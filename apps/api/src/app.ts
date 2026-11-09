@@ -1,4 +1,6 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import type { Finding } from "@review-bot/review-engine";
+import { deduplicateFindings } from "./dedup.js";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
 import { ReviewRequestSchema, reviewCode } from "@review-bot/review-engine";
@@ -23,8 +25,10 @@ export async function buildApp(): Promise<FastifyInstance> {
 
   app.get("/health", async () => ({ status: "ok" }));
 
+  
   app.post("/api/review", async (request, reply) => {
     const parsed = ReviewRequestSchema.safeParse(request.body);
+
     if (!parsed.success) {
       return reply.code(400).send({
         error: "Invalid review request",
@@ -43,13 +47,60 @@ export async function buildApp(): Promise<FastifyInstance> {
 
     try {
       const result = reviewCode(parsed.data);
-      return reply.code(200).send(result);
+      const apiKey = process.env.GROQ_API_KEY?.trim();
+
+      if (!apiKey) {
+        return reply.code(200).send({
+          ...result,
+          aiReviewStatus: "skipped",
+          aiReviewMessage: "Groq API key is not configured. Deterministic review only."
+        });
+      }
+
+      try {
+        const { reviewWithAi } = await import("./ai-review.js");
+        const aiFindings = await reviewWithAi(
+          parsed.data.filename,
+          parsed.data.code
+        );
+
+        const dedupedAiFindings = deduplicateFindings(result.findings, aiFindings);
+        const additionalFindings = dedupedAiFindings;
+
+        return reply.code(200).send({
+          ...result,
+          findings: [...result.findings, ...additionalFindings],
+          aiReviewStatus: "completed",
+          aiReviewMessage: `AI review completed. Added ${additionalFindings.length} additional finding(s).`
+        });
+      } catch (error) {
+        const errorMessage =
+          error instanceof Error ? error.message : String(error);
+
+        const safeMessage = errorMessage.replace(
+          /gsk_[A-Za-z0-9_-]+/g,
+          "[REDACTED]"
+        );
+
+        request.log.warn(
+          { aiError: safeMessage },
+          "AI review unavailable; returning deterministic findings."
+        );
+
+        return reply.code(200).send({
+          ...result,
+          aiReviewStatus: "unavailable",
+          aiReviewMessage:
+            "AI review could not complete. Showing deterministic findings only."
+        });
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : "Review failed";
       return reply.code(400).send({ error: message });
     }
   });
 
+  
  app.setErrorHandler((error, request, reply) => {
   const statusCode =
     typeof error === "object" &&

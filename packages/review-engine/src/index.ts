@@ -23,7 +23,13 @@ export interface Finding {
   evidence: string;
   explanation: string;
   suggestion: string;
-  source: "deterministic"| "ai";
+  source: "deterministic" | "ai";
+  // New optional fields for AI & verification
+  category?: string;
+  verificationStatus?: "verified" | "rejected" | "unavailable";
+  rejectionReason?: string;
+  // Lightweight metadata (engine version & timestamp)
+  metadata?: { engineVersion: string; timestamp: string };
 }
 
 export interface ReviewResult {
