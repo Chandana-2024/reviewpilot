@@ -58,20 +58,34 @@ export async function buildApp(): Promise<FastifyInstance> {
       }
 
       try {
+        // AI review with evidence validation and verification integration
         const { reviewWithAi } = await import("./ai-review.js");
-        const aiFindings = await reviewWithAi(
-          parsed.data.filename,
-          parsed.data.code
-        );
+        const { validateAiEvidence } = await import("./ai-evidence-validator.js");
+        const { verifyAiFindings } = await import("./ai-verifier.js");
 
-        const dedupedAiFindings = deduplicateFindings(result.findings, aiFindings);
-        const additionalFindings = dedupedAiFindings;
+        // Step 1: Generate AI findings
+        const aiFindings = await reviewWithAi(parsed.data.filename, parsed.data.code);
 
+        // Step 2: Validate evidence
+        const validationResult = validateAiEvidence(aiFindings, parsed.data.code);
+        const acceptedFindings = validationResult.accepted;
+
+        // Step 3: Verify accepted findings (if any)
+        let verifiedFindings: typeof acceptedFindings = [];
+        if (acceptedFindings.length > 0) {
+          const verified = await verifyAiFindings(acceptedFindings, parsed.data.code);
+          // Keep only explicitly verified findings
+          verifiedFindings = verified.filter((f) => f.verificationStatus === "verified");
+        }
+
+        // Combine deterministic findings with newly verified AI findings, deduplicating against deterministic results
+        const dedupedVerified = deduplicateFindings(result.findings, verifiedFindings);
+        const additionalFindings = dedupedVerified;
         return reply.code(200).send({
           ...result,
           findings: [...result.findings, ...additionalFindings],
           aiReviewStatus: "completed",
-          aiReviewMessage: `AI review completed. Added ${additionalFindings.length} additional finding(s).`
+          aiReviewMessage: `AI review completed. Added ${additionalFindings.length} verified finding(s).`
         });
       } catch (error) {
         const errorMessage =
