@@ -12,7 +12,7 @@
   "dev:api": "npm --workspace @review-bot/api run dev",
   "dev:web": "npm --workspace @review-bot/web run dev",
   "build": "npm run build --workspace @review-bot/review-engine && npm run build --workspace @review-bot/api && npm run build --workspace @review-bot/web",
-  "test": "npm run test --workspace @review-bot/review-engine && npm run build --workspace @review-bot/review-engine && npm run test --workspace @review-bot/api",
+    "test": "npm run test --workspace @review-bot/review-engine && npm run build --workspace @review-bot/review-engine && npm run test --workspace @review-bot/api && npm run test --workspace @review-bot/web",
   "typecheck": "npm run typecheck --workspace @review-bot/review-engine && npm run build --workspace @review-bot/review-engine && npm run typecheck --workspace @review-bot/api && npm run typecheck --workspace @review-bot/web"
 },
   "devDependencies": {

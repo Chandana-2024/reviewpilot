@@ -32,6 +32,11 @@ export * from "./ranking.js";
 export * from "./confidence.js";
 export * from "./limits.js";
 export * from "./dedup.js";
+export * from "./diff/index.js";
+export * from "./context/index.js";
+export * from "./diagnostics/index.js";
+export * from "./analyzers/index.js";
+export * from "./pipeline/index.js";
 
 export interface ReviewOptions {
   minConfidence?: number | string | null | undefined;

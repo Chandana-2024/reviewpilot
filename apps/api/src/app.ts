@@ -1,9 +1,13 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
+import { z } from "zod";
 import {
   collectDeterministicFindings,
+  DiffParseError,
   finalizeReview,
+  isUnsafeRepoPath,
+  reviewRepositoryDiff,
   ReviewRequestSchema,
   type ReviewOptions
 } from "@review-bot/review-engine";
@@ -11,6 +15,63 @@ import {
 export interface BuildAppOptions {
   reviewOptions?: ReviewOptions | undefined;
 }
+
+const MAX_DIFF_FILES = 200;
+const MAX_DIFF_SNAPSHOT_BYTES = 900 * 1024;
+
+const SafeRepoPathKeySchema = z
+  .string()
+  .min(1)
+  .max(240)
+  .refine((p) => !isUnsafeRepoPath(p).unsafe, {
+    message:
+      "Unsafe repository path (path traversal, drive letters, and absolute paths are forbidden)"
+  });
+
+export const DiffReviewRequestSchema = z
+  .object({
+    repositoryId: z.string().trim().min(1).max(160).optional(),
+    pullRequestId: z
+      .union([z.string().trim().min(1).max(64), z.number().int().positive()])
+      .optional(),
+    baseSha: z
+      .string()
+      .trim()
+      .regex(/^[a-fA-F0-9]{4,64}$/, "baseSha must be a valid hex commit SHA")
+      .optional(),
+    headSha: z
+      .string()
+      .trim()
+      .regex(/^[a-fA-F0-9]{4,64}$/, "headSha must be a valid hex commit SHA")
+      .optional(),
+    diff: z.string().min(1).max(512 * 1024),
+    files: z.record(SafeRepoPathKeySchema, z.string().max(256 * 1024)),
+    config: z
+      .object({
+        reviewMode: z
+          .enum(["changed-lines", "full-file", "hybrid"])
+          .optional(),
+        minConfidence: z.number().min(0).max(1).optional(),
+        maxComments: z.number().int().min(0).max(500).optional(),
+        tokenBudget: z.number().int().min(100).max(32000).optional(),
+        ignorePatterns: z.array(z.string().min(1).max(160)).max(50).optional(),
+        includePatterns: z.array(z.string().min(1).max(160)).max(50).optional(),
+        enableTypeCheck: z.boolean().optional(),
+        enableAstContext: z.boolean().optional(),
+        analyzers: z
+          .object({
+            semgrep: z.object({ enabled: z.boolean().optional() }).optional(),
+            gitleaks: z.object({ enabled: z.boolean().optional() }).optional(),
+            npmAudit: z.object({ enabled: z.boolean().optional() }).optional(),
+            osvScanner: z.object({ enabled: z.boolean().optional() }).optional()
+          })
+          .strict()
+          .optional()
+      })
+      .strict()
+      .optional()
+  })
+  .strict();
 
 function getEffectiveReviewOptions(
   overrides?: ReviewOptions
@@ -95,40 +156,34 @@ export async function buildApp(
       }
 
       try {
-        // AI review with evidence validation and verification integration
         const { reviewWithAi } = await import("./ai-review.js");
         const { validateAiEvidence } = await import(
           "./ai-evidence-validator.js"
         );
         const { verifyAiFindings } = await import("./ai-verifier.js");
 
-        // Step 1: Generate AI findings
         const aiFindings = await reviewWithAi(
           parsed.data.filename,
           parsed.data.code
         );
 
-        // Step 2: Validate evidence
         const validationResult = validateAiEvidence(
           aiFindings,
           parsed.data.code
         );
         const acceptedFindings = validationResult.accepted;
 
-        // Step 3: Verify accepted findings (if any)
         let verifiedFindings: typeof acceptedFindings = [];
         if (acceptedFindings.length > 0) {
           const verified = await verifyAiFindings(
             acceptedFindings,
             parsed.data.code
           );
-          // Keep only explicitly verified findings
           verifiedFindings = verified.filter(
             (f) => f.verificationStatus === "verified"
           );
         }
 
-        // Step 4: Merge, deduplicate, filter by confidence, rank, score, calculate final PR risk, and cap presentation
         const { aiAddedCount, ...finalized } = finalizeReview(
           {
             filename: parsed.data.filename,
@@ -184,6 +239,141 @@ export async function buildApp(
     }
   });
 
+  app.post(
+    "/api/review/diff",
+    { bodyLimit: 1024 * 1024 },
+    async (request, reply) => {
+      const parsed = DiffReviewRequestSchema.safeParse(request.body);
+
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: "Invalid PR diff review request",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message
+          }))
+        });
+      }
+
+      const fileEntries = Object.entries(parsed.data.files);
+      if (fileEntries.length > MAX_DIFF_FILES) {
+        return reply.code(400).send({
+          error: `Too many files in snapshot (${fileEntries.length}); maximum is ${MAX_DIFF_FILES}.`
+        });
+      }
+
+      let totalBytes = 0;
+      for (const [, content] of fileEntries) {
+        totalBytes += Buffer.byteLength(content, "utf8");
+        if (totalBytes > MAX_DIFF_SNAPSHOT_BYTES) {
+          return reply.code(413).send({
+            error: `Repository snapshot exceeds maximum size (${MAX_DIFF_SNAPSHOT_BYTES} bytes).`
+          });
+        }
+      }
+
+      const effectivePhase1Opts = getEffectiveReviewOptions(
+        options?.reviewOptions
+      );
+      const apiKey = process.env.GROQ_API_KEY?.trim();
+
+      try {
+        const result = await reviewRepositoryDiff(
+          {
+            repositoryId: parsed.data.repositoryId,
+            pullRequestId: parsed.data.pullRequestId,
+            baseSha: parsed.data.baseSha,
+            headSha: parsed.data.headSha,
+            diff: parsed.data.diff,
+            files: parsed.data.files,
+            config: {
+              reviewMode: parsed.data.config?.reviewMode,
+              minConfidence:
+                parsed.data.config?.minConfidence ??
+                effectivePhase1Opts.minConfidence,
+              maxComments:
+                parsed.data.config?.maxComments ??
+                effectivePhase1Opts.maxComments,
+              tokenBudget: parsed.data.config?.tokenBudget,
+              ignorePatterns: parsed.data.config?.ignorePatterns,
+              includePatterns: parsed.data.config?.includePatterns,
+              enableTypeCheck: parsed.data.config?.enableTypeCheck,
+              enableAstContext: parsed.data.config?.enableAstContext,
+              analyzers: parsed.data.config?.analyzers
+            }
+          },
+          apiKey
+            ? {
+                aiReviewer: async ({ filename, code, contextPackage }) => {
+                  try {
+                    const { reviewWithAi } = await import("./ai-review.js");
+                    const { validateAiEvidence } = await import(
+                      "./ai-evidence-validator.js"
+                    );
+                    const { verifyAiFindings } = await import(
+                      "./ai-verifier.js"
+                    );
+
+                    const rawAi = await reviewWithAi(filename, code, {
+                      contextPackage
+                    });
+                    const validated = validateAiEvidence(rawAi, code);
+                    if (validated.accepted.length === 0) {
+                      return {
+                        status: "completed",
+                        findings: [],
+                        message: "No AI findings passed evidence validation."
+                      };
+                    }
+                    const verified = await verifyAiFindings(
+                      validated.accepted,
+                      code
+                    );
+                    const kept = verified.filter(
+                      (f) => f.verificationStatus === "verified"
+                    );
+                    return {
+                      status: "completed",
+                      findings: kept,
+                      message: `Verified ${kept.length} AI finding(s).`
+                    };
+                  } catch (error) {
+                    const msg =
+                      error instanceof Error ? error.message : String(error);
+                    const safeMsg = msg.replace(
+                      /gsk_[A-Za-z0-9_-]+/g,
+                      "[REDACTED]"
+                    );
+                    request.log.warn(
+                      { aiError: safeMsg, filename },
+                      "AI diff review unavailable for file; continuing with deterministic/other analyzers."
+                    );
+                    return {
+                      status: "unavailable",
+                      findings: [],
+                      message: safeMsg
+                    };
+                  }
+                }
+              }
+            : undefined
+        );
+
+        return reply.code(200).send(result);
+      } catch (error) {
+        if (error instanceof DiffParseError) {
+          return reply.code(400).send({
+            error: "Malformed unified diff",
+            message: error.message
+          });
+        }
+        const message =
+          error instanceof Error ? error.message : "PR diff review failed";
+        return reply.code(400).send({ error: message });
+      }
+    }
+  );
+
   app.setErrorHandler((error, request, reply) => {
     const statusCode =
       typeof error === "object" &&
@@ -200,7 +390,7 @@ export async function buildApp(
 
     if (statusCode === 413) {
       return reply.code(413).send({
-        error: "Request too large. Maximum request body is 256 KiB."
+        error: "Request too large."
       });
     }
 

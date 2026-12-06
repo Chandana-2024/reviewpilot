@@ -220,6 +220,18 @@ function hasContainment(normA: string, normB: string): boolean {
   return shorter.length >= 4 && longer.includes(shorter);
 }
 
+function extractAdvisoryIds(finding: Finding): Set<string> {
+  const text = `${finding.ruleId} ${finding.explanation} ${finding.description ?? ""}`;
+  const matches =
+    text.match(/(?:GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|CVE-\d{4}-\d{4,})/gi) ??
+    [];
+  return new Set(matches.map((m) => m.toUpperCase()));
+}
+
+function isDependencyAnalyzer(analyzer?: string): boolean {
+  return analyzer === "npm-audit" || analyzer === "osv-scanner";
+}
+
 /**
  * Determine conservatively whether two findings describe the same underlying issue.
  */
@@ -231,9 +243,27 @@ export function areDuplicateFindings(a: Finding, b: Finding): boolean {
     return false;
   }
 
-  // Deterministic findings come from explicit static rules at exact locations;
-  // two different deterministic rule IDs or different columns on the same line
-  // (e.g. multiple unused variables on one line) are distinct findings.
+  // Cross-tool dependency vulnerability deduplication (e.g. npm-audit vs osv-scanner).
+  if (
+    isDependencyAnalyzer(a.analyzer) &&
+    isDependencyAnalyzer(b.analyzer) &&
+    a.analyzer !== b.analyzer
+  ) {
+    const pkgA = a.evidence.split("@")[0]?.trim().toLowerCase() ?? "";
+    const pkgB = b.evidence.split("@")[0]?.trim().toLowerCase() ?? "";
+    if (pkgA.length > 0 && pkgA === pkgB) {
+      const advA = extractAdvisoryIds(a);
+      const advB = extractAdvisoryIds(b);
+      for (const id of advA) {
+        if (advB.has(id)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // Deterministic findings from the same analyzer come from explicit static rules at
+  // exact locations; two different ESLint rules or columns on one line are distinct.
   if (a.source === "deterministic" && b.source === "deterministic") {
     return (
       a.ruleId === b.ruleId &&
