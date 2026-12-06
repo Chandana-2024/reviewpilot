@@ -80,6 +80,24 @@ Partial failure of any optional analyzer never crashes or invalidates the overal
 
 ```bash
 npm install
+```
+
+Create a `.env` file in the project root:
+
+```env
+HOST=127.0.0.1
+PORT=3001
+WEB_ORIGIN=http://localhost:5173
+
+GROQ_API_KEY=your_groq_api_key
+GROQ_MODEL=openai/gpt-oss-120b
+```
+
+Keep your API key private. Never commit your actual `.env` file.
+
+Start the application:
+
+```bash
 npm run dev
 ```
 
