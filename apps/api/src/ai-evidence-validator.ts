@@ -79,7 +79,16 @@ export function validateAiEvidence(
 
     if (occurrences.length === 1) {
       const { actualLine, actualColumn } = computeLocation(occurrences[0]!);
-      const corrected = { ...f, line: actualLine, column: actualColumn } as Finding;
+      const evidenceLines = f.evidence.split(/\r?\n/);
+      const endLine = actualLine + Math.max(0, evidenceLines.length - 1);
+      const corrected: Finding = {
+        ...f,
+        line: actualLine,
+        column: actualColumn,
+        startLine: actualLine,
+        endLine,
+        startColumn: actualColumn
+      };
       accepted.push(corrected);
       continue;
     }

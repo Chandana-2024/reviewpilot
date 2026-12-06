@@ -17,7 +17,7 @@ type Finding = {
   ruleId: string;
   title: string;
   severity: "Critical" | "High" | "Medium" | "Low" | "Info";
-  confidence: number;
+  confidence?: number | null;
   line: number;
   column: number;
   evidence: string;
@@ -341,7 +341,7 @@ export default function App() {
                     <pre className="evidence"><code>{finding.evidence}</code></pre>
                     <p>{finding.explanation}</p>
                     <div className="suggestion"><strong>Suggested next step</strong><p>{finding.suggestion}</p></div>
-                    <div className="confidence">AI confidence estimate: {Math.round(finding.confidence * 100)}%</div>
+                    <div className="confidence">AI confidence estimate: {typeof finding.confidence === "number" ? `${Math.round(finding.confidence * 100)}%` : "Unknown"}</div>
                   </article>
                 ))}
               </section>
@@ -359,7 +359,7 @@ export default function App() {
                 <pre className="evidence"><code>{finding.evidence}</code></pre>
                 <p>{finding.explanation}</p>
                 <div className="suggestion"><strong>Suggested next step</strong><p>{finding.suggestion}</p></div>
-                <div className="confidence">Rule confidence estimate: {Math.round(finding.confidence * 100)}%</div>
+                <div className="confidence">Rule confidence estimate: {typeof finding.confidence === "number" ? `${Math.round(finding.confidence * 100)}%` : "Unknown"}</div>
               </article>
             ))}
 

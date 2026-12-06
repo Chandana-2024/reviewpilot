@@ -2,6 +2,8 @@ import Groq from "groq-sdk";
 import { z } from "zod";
 import type { Finding } from "@review-bot/review-engine";
 
+export const AI_REVIEW_PROMPT_VERSION = "phase1-v1";
+
 const SeveritySchema = z.enum([
   "Critical",
   "High",
@@ -19,7 +21,8 @@ const AiFindingSchema = z.object({
   column: z.number().int().positive(),
   evidence: z.string().min(1).max(500),
   explanation: z.string().trim().min(1).max(2000),
-  suggestion: z.string().trim().min(1).max(2000)
+  suggestion: z.string().trim().min(1).max(2000),
+  category: z.string().trim().min(1).max(60).optional()
 });
 
 const AiResponseSchema = z.object({
@@ -125,9 +128,10 @@ export async function reviewWithAi(
   }
 
   const client = new Groq({ apiKey });
+  const model = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
 
   const completion = await client.chat.completions.create({
-    model: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
+    model,
     temperature: 0,
     max_tokens: 2500,
     messages: [
@@ -217,6 +221,14 @@ ${code}
     acceptedFindings.push({
       ...finding,
       id: `ai-${finding.ruleId}-${finding.line}-${index}`,
+      filePath: filename,
+      startLine: finding.line,
+      endLine: finding.line,
+      startColumn: finding.column,
+      description: finding.explanation,
+      suggestedFix: finding.suggestion,
+      model,
+      promptVersion: AI_REVIEW_PROMPT_VERSION,
       source: "ai"
     });
   }
