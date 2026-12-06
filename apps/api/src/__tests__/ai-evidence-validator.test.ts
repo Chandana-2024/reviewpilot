@@ -38,7 +38,7 @@ describe("AI evidence validator", () => {
 
     expect(result.accepted).toHaveLength(1);
 
-    const corrected = result.accepted[0];
+    const corrected = result.accepted[0]!;
     expect(corrected.line).toBe(2);
     expect(corrected.column).toBe(3);
 
@@ -58,7 +58,7 @@ describe("AI evidence validator", () => {
     expect(result.accepted).toHaveLength(0);
     expect(result.ambiguous).toHaveLength(0);
     expect(result.rejected).toHaveLength(1);
-    expect(result.rejected[0].reason).toMatch(/not found/);
+    expect(result.rejected[0]!.reason).toMatch(/not found/);
   });
 
   test("marks ambiguous when evidence appears multiple times", () => {
@@ -70,7 +70,7 @@ describe("AI evidence validator", () => {
 
     expect(result.accepted).toHaveLength(0);
     expect(result.ambiguous).toHaveLength(1);
-    expect(result.ambiguous[0].reason).toMatch(/multiple locations/);
+    expect(result.ambiguous[0]!.reason).toMatch(/multiple locations/);
     expect(result.rejected).toHaveLength(0);
   });
 
@@ -125,7 +125,7 @@ describe("AI evidence validator", () => {
 
     expect(result.accepted).toHaveLength(1);
 
-    const corrected = result.accepted[0];
+    const corrected = result.accepted[0]!;
     expect(corrected.line).toBe(1);
     expect(corrected.column).toBe(1);
   });
@@ -138,7 +138,7 @@ describe("AI evidence validator", () => {
 
     expect(result.accepted).toHaveLength(1);
 
-    const corrected = result.accepted[0];
+    const corrected = result.accepted[0]!;
 
     // Emoji occupies 2 UTF-16 code units, plus one space.
     // Therefore, console starts at column 4.
