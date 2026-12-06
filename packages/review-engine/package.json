@@ -16,10 +16,12 @@
     "@typescript-eslint/parser": "^8.72.2",
     "eslint": "^9.39.5",
     "eslint-plugin-react-hooks": "^7.1.1",
+    "ts-morph": "^27.0.2",
     "typescript": "^5.7.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@types/node": "^22.20.7",
     "vitest": "^5.0.5"
   }
 }

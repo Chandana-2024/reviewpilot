@@ -1,129 +1,82 @@
 # ReviewPilot — AI-Powered Code Review Bot
 
-**Version:** `0.2.0` (Development)  
-**Status:** AI-assisted prototype
+**Phase:** Phase 2 (PR Diff Ingestion & Repository Intelligence)  
+**Stack:** TypeScript, React + Vite, Fastify, Zod, ESLint, `ts-morph`, Groq SDK, Vitest
 
-ReviewPilot is an AI-assisted JavaScript and TypeScript code review tool that combines deterministic static analysis with AI-generated findings, evidence validation, and a separate AI verification step.
+ReviewPilot combines deterministic static analysis, isolated TypeScript type checking, `ts-morph` AST repository context retrieval, token-budgeted context packaging, optional security tool adapters, and two-pass AI review (detection + evidence validation + verification).
 
-The goal is to identify potentially risky code, provide actionable explanations, and reduce unsupported AI-generated findings.
+---
 
-## Features
+## Phase 2 Architecture
 
-### 1. Deterministic Code Analysis
-- JavaScript and TypeScript source-code review.
-- Syntax diagnostics.
-- Detection of risky patterns such as `eval`, `new Function`, and unsafe `innerHTML` assignments.
-- Heuristic detection of hard-coded secrets.
-- Findings include severity, confidence, source location, explanation, and suggested remediation.
+- `packages/review-engine/src/`
+  - `types.ts`: Shared Zod schemas (`ReviewRequestSchema`, `FindingSchema`) and finding contracts supporting GitHub PR integration fields.
+  - `index.ts`: In-memory ESLint (`no-debugger`, `no-unreachable`, `no-constant-condition`, `no-dupe-keys`, `@typescript-eslint/no-unused-vars`, `@eslint-react`, `eslint-plugin-react-hooks`), TypeScript syntax transpilation, and regex security checks.
+  - `risk.ts`: Final PR risk evaluation (`Critical`, `High`, `Medium`, `Low`) combining severity, confidence, verification status, and blast radius (Authentication, Authorization, Payment processing, Sensitive data, Public APIs).
+  - `scoring.ts`: Weighted 7-dimension Code Strength Score (0–100) across Correctness (25%), Security (25%), Reliability (15%), Testing (15%), Maintainability (10%), Performance (5%), and Type Safety (5%). Unmeasured dimensions are explicitly marked `unavailable` rather than awarded fabricated 100s.
+  - `ranking.ts`: Deterministic finding ranking by severity, security priority, blast radius, confidence, and verification status.
+  - `confidence.ts`: Configurable confidence thresholds preserving deterministic findings and handling unknown confidence via documented policy.
+  - `limits.ts`: Configurable comment cap applied after ranking, preserving `allFindings` separately from the capped presentation `findings` list.
+  - `dedup.ts`: Conservative cross-source and cross-tool deduplication (deterministic, AI, and dependency scanners) preserving metadata without merging distinct security issues.
+  - `diff/`: Unified Git diff parser (`parser.ts`), configurable changed-file filter (`filter.ts`), and changed-line review mapper (`review.ts`).
+  - `context/`: Read-only in-memory `ts-morph` AST context retrieval (`ast.ts`) and secret-safe token-budgeted context builder (`builder.ts`).
+  - `diagnostics/`: Isolated TypeScript semantic project type-checking (`typescript.ts`).
+  - `analyzers/`: Sandboxed external security adapters (`semgrep.ts`, `gitleaks.ts`, `npm-audit.ts`, `osv-scanner.ts`) via `runner.ts`.
+  - `pipeline/`: Unified multi-file PR diff review pipeline (`repository-review.ts`).
+- `apps/api/src/`: Fastify API (`GET /health`, `POST /api/review`, `POST /api/review/diff`), Groq detector (`ai-review.ts`), evidence validator (`ai-evidence-validator.ts`), and AI verifier (`ai-verifier.ts`).
+- `apps/web/src/`: React + Vite interface supporting both Single File and PR Diff review modes.
 
-### 2. AI-Assisted Code Review
-- Uses the Groq API for AI-powered code analysis.
-- Generates structured findings in JSON format.
-- Uses Zod schemas to validate AI responses.
-- Rejects malformed responses and unsupported evidence.
+---
 
-### 3. Evidence Validation
-- Checks whether AI-provided evidence exists in the submitted source code.
-- Validates reported line and column positions.
-- Rejects findings with invalid or mismatched evidence.
-- Helps prevent unsupported findings from reaching the final review.
+## Diff Ingestion & Changed-Line Mapping
 
-### 4. AI Verification
-- Sends evidence-validated findings through a separate verification step.
-- Accepts only explicitly verified AI findings.
-- Handles duplicate, missing, rejected, and unavailable verification results.
-- Preserves deterministic findings if AI review fails.
+1. **Unified Diff Parsing** (`parseUnifiedDiff`): Parses `diff --git` and plain unified diffs across multiple files and hunks, distinguishing `added`, `deleted`, `modified`, and `renamed` files, handling empty/binary files, tracking exact 1-based old/new line numbers, and rejecting malformed diffs with `DiffParseError`.
+2. **File Exclusion Configuration** (`filterChangedFiles`): Normalizes Windows (`\`) and Unix (`/`) paths, blocks path traversal (`..`, absolute paths, drive letters), and skips generated/vendor paths by default:
+   - Directories: `node_modules/`, `dist/`, `build/`, `coverage/`, `.next/`, `generated/`, `vendor/`
+   - Lockfiles: `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`
+   - Minified bundles & declarations: `*.min.js`, `*.min.mjs`, `*.min.cjs`, `*.d.ts`, `*.d.mts`, `*.d.cts`
+   - Configurable via `ignorePatterns` and `includePatterns` (safe overrides never bypass path traversal checks).
+3. **Review Modes** (`mapFindingsToChangedLines`):
+   - `changed-lines` *(default for PR review)*: Keeps findings touching added lines (including multi-line vulnerabilities spanning unchanged supporting lines, anchored via `inlineCommentLine` to an added line). Never comments on deleted lines and excludes pre-existing unchanged-line issues.
+   - `hybrid`: Includes changed-line findings plus hunk-context findings marked `preExisting: true`.
+   - `full-file`: Evaluates entire changed files while distinguishing `added`, `context`, and `unchanged` findings.
 
-### 5. API Reliability
-- Fastify-based API.
-- Request validation using Zod.
-- Rate limiting and CORS configuration.
-- Deterministic fallback when the AI service is unavailable.
-- Structured AI review statuses: `completed`, `skipped`, and `unavailable`.
+---
 
-## How It Works
+## AST Context Retrieval & Token Budget
 
-```text
-           Source Code
-                |
-                v
-       Deterministic Review
-                |
-                v
-        AI Review (Groq)
-                |
-                v
-       Evidence Validation
-                |
-                v
-         AI Verification
-                |
-                v
-     Keep Verified AI Findings
-                |
-                v
-       Deduplicate Findings
-                |
-                v
-         Final Review Result
-```
+- **AST Retrieval** (`retrieveAstContext`): Builds an in-memory, read-only `ts-morph` project from supplied snapshot files (never executing repository code and skipping ignored paths). Retrieves imports, exported functions, function/method/class definitions, interfaces, type aliases, variables, callers, callees, and related test files (`*.test.*`, `*.spec.*`, `__tests__/*`). Records explicit `limitations` when unresolved imports, dynamic imports, or reflection limit call-graph completeness.
+- **Token-Budgeted Context Builder** (`buildContextPackage`): Uses a pluggable `TokenEstimator` (defaulting to a conservative character-based estimator) to assemble a structured `ContextPackage` in strict priority order:
+  1. Changed hunks
+  2. Enclosing/changed function definitions
+  3. Related types & interfaces
+  4. Callers & callees
+  5. Related test excerpts
+  - Deduplicates snippets, truncates safely on line boundaries, tracks `included` and `excluded` entries with reasons, and **redacts/excludes discovered secrets** so credentials never enter AI prompts.
 
-If the Groq API key is missing or an AI step fails, ReviewPilot returns deterministic findings instead.
+---
 
-## Tech Stack
+## Analyzers & Tool Availability Behavior
 
-| Component | Technology |
-|---|---|
-| Frontend | React, Vite |
-| Backend | Node.js, TypeScript, Fastify |
-| AI Integration | Groq SDK |
-| AI Model | Configurable through `GROQ_MODEL` |
-| Validation | Zod |
-| Testing | Vitest |
-| Package Management | npm Workspaces |
+| Analyzer | Required or Optional | Behavior When Unavailable / Unconfigured |
+|---|---|---|
+| Deterministic (ESLint, TS syntax, regex security) | **Built-in (Always active)** | Runs in memory on every JS/TS review. |
+| Isolated TypeScript Type Checker (`TS-TYPE-*`) | **Built-in (Configurable, default on)** | Gracefully falls back if `tsconfig.json` is missing/invalid; strips untrusted `compilerOptions.plugins`. |
+| AI Detector + Evidence Validator + Verifier (Groq) | **Optional** (`GROQ_API_KEY`) | Returns `aiReviewStatus: "skipped"` if no key, or `"unavailable"` on API/schema error without failing the review. |
+| Semgrep (`semgrep`) | **Optional** (`analyzers.semgrep.enabled`) | Returns `skipped` unless enabled; `unavailable` if executable is missing; `error` on timeout/invalid JSON. |
+| Gitleaks (`gitleaks`) | **Optional** (`analyzers.gitleaks.enabled`) | Runs with `--no-git --redact` and redacts secrets in findings; returns `unavailable` if missing. |
+| npm audit (`npm`) | **Optional** (`analyzers.npmAudit.enabled`) | Requires `package.json` + `package-lock.json`; copies only manifest/lockfile (never `.npmrc`), uses `--ignore-scripts`. |
+| OSV-Scanner (`osv-scanner`) | **Optional** (`analyzers.osvScanner.enabled`) | Scans lockfiles in temp sandbox; cross-tool deduplicated against `npm-audit` by package + CVE/GHSA ID. |
 
-## Project Structure
+Partial failure of any optional analyzer never crashes or invalidates the overall review.
 
-```text
-reviewpilot/
-├── apps/
-│   ├── api/
-│   │   └── src/
-│   │       ├── ai-review.ts
-│   │       ├── ai-evidence-validator.ts
-│   │       ├── ai-verifier.ts
-│   │       ├── app.ts
-│   │       └── __tests__/
-│   └── web/
-├── packages/
-│   └── review-engine/
-├── package.json
-└── README.md
-```
+---
 
-## Requirements
+## API Usage
 
-- Node.js 20 or newer
-- npm 10 or newer
-- Groq API key for AI-assisted reviews
+### Requirements & Local Run
 
-Check your installed versions:
-
-```bash
-node --version
-npm --version
-```
-
-## Installation and Setup
-
-Clone the repository:
-
-```bash
-git clone https://github.com/Chandana-2024/reviewpilot.git
-cd reviewpilot
-```
-
-Install dependencies:
+- Node.js 20+ and npm 10+
 
 ```bash
 npm install
@@ -148,68 +101,72 @@ Start the application:
 npm run dev
 ```
 
-Open the frontend:
+- Frontend: `http://127.0.0.1:5173`
+- API: `http://127.0.0.1:3001`
+- Health Check: `GET /health`
 
-`http://localhost:5173`
+### `POST /api/review` (Single-File Review)
 
-The API runs at:
-
-`http://127.0.0.1:3001`
-
-Health check:
-
-`http://127.0.0.1:3001/health`
-
-## Testing
-
-Run the complete test suite:
-
-```bash
-npm test
+```json
+{
+  "filename": "src/example.ts",
+  "code": "export function run(x: string) { return eval(x); }"
+}
 ```
 
-Run type checking:
+### `POST /api/review/diff` (PR Diff & Repository Intelligence Review)
+
+```json
+{
+  "repositoryId": "Chandana-2024/reviewpilot",
+  "pullRequestId": 12,
+  "baseSha": "1111aaaa",
+  "headSha": "2222bbbb",
+  "diff": "diff --git a/src/app.ts b/src/app.ts\n...",
+  "files": {
+    "tsconfig.json": "{\"compilerOptions\":{\"strict\":true}}",
+    "src/app.ts": "..."
+  },
+  "config": {
+    "reviewMode": "changed-lines",
+    "minConfidence": 0.5,
+    "maxComments": 25,
+    "tokenBudget": 4000,
+    "enableTypeCheck": true,
+    "enableAstContext": true,
+    "analyzers": {
+      "semgrep": { "enabled": false },
+      "gitleaks": { "enabled": false },
+      "npmAudit": { "enabled": false },
+      "osvScanner": { "enabled": false }
+    }
+  }
+}
+```
+
+Environment variables (`.env`, never commit actual secrets):
+- `GROQ_API_KEY`: Optional Groq API key for two-pass AI review.
+- `GROQ_MODEL`: Optional Groq model override (default `openai/gpt-oss-120b`).
+- `REVIEW_MIN_CONFIDENCE`: Optional confidence threshold `[0, 1]` (default `0.5`).
+- `REVIEW_MAX_COMMENTS`: Optional presentation comment cap (default `25`).
+
+---
+
+## Verification
 
 ```bash
 npm run typecheck
-```
-
-Build all workspaces:
-
-```bash
+npm test
 npm run build
 ```
 
-Run API tests separately:
+---
 
-```bash
-npm run test --workspace=@review-bot/api
-```
+## Security & Known Limitations
 
-## Security and Limitations
-
-- Submitted source code is analyzed as text and is not executed by the review API.
-- The API request body is limited to 256 KiB.
-- The API uses rate limiting.
-- The secret detector is heuristic and may produce false positives or miss secrets.
-- AI-generated findings are not guaranteed to be correct.
-- Evidence validation and AI verification reduce unsupported findings but do not guarantee that every issue is detected.
-- Do not submit production secrets or confidential source code.
-- This is a development prototype, not a replacement for professional security auditing or established static-analysis tools.
-
-## Future Improvements
-
-- GitHub App integration for automated pull-request reviews.
-- Parser-aware analysis and deeper TypeScript diagnostics.
-- Improved bug detection and false-positive benchmarking.
-- Review history and persistent storage.
-- Advanced reporting and code-quality metrics.
-- Deployment and production-readiness improvements.
-
-## Author
-
-**Developed as an AI-assisted code review project.**
-
-GitHub: [Chandana-2024](https://github.com/Chandana-2024)
-
-Repository: [ReviewPilot](https://github.com/Chandana-2024/reviewpilot)
+- **Untrusted code isolation**: Submitted source code and repository snapshots are analyzed as text/AST in memory or isolated temporary workspaces. Arbitrary repository npm scripts and `tsconfig` compiler plugins are never executed.
+- **Process sandboxing**: External CLI analyzers run via `execFile` (`shell: false`) with explicit argument arrays, timeouts, output caps, and sanitized environments stripped of `GROQ_API_KEY`, `GITHUB_TOKEN`, and `.npmrc` tokens.
+- **Path validation**: Requests reject `..`, null bytes, drive-letter paths, and absolute paths.
+- **Partial call graphs**: Static AST analysis cannot completely resolve dynamic imports (`import(expr)`), reflection, or missing third-party packages; these limitations are surfaced explicitly.
+- **Unmeasured metrics**: Testing and Performance Code Strength dimensions remain `unavailable` until real test/benchmark signals are supplied in Phase 3+.
+- **Prototype scope**: GitHub App webhook verification, repository cloning, and inline PR comment posting belong to Phase 3.

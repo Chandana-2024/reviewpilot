@@ -1,6 +1,6 @@
 import Groq from "groq-sdk";
 import { z } from "zod";
-import type { Finding } from "@review-bot/review-engine";
+import type { ContextPackage, Finding } from "@review-bot/review-engine";
 
 export const AI_REVIEW_PROMPT_VERSION = "phase1-v1";
 
@@ -117,9 +117,33 @@ function normalizeAiResponse(raw: unknown): unknown {
   };
 }
 
+export interface AiReviewOptions {
+  contextPackage?: ContextPackage | undefined;
+}
+
+function formatContextForPrompt(pkg?: ContextPackage): string {
+  if (!pkg || pkg.included.length === 0) {
+    return "";
+  }
+
+  const sections = pkg.included
+    .filter((s) => s.kind !== "changed-code")
+    .map(
+      (s) =>
+        `[${s.kind}] ${s.filePath}:${s.startLine}-${s.endLine} (${s.label})\n${s.content}`
+    );
+
+  if (sections.length === 0) {
+    return "";
+  }
+
+  return `\n\n<repository_context>\n${sections.join("\n\n")}\n</repository_context>`;
+}
+
 export async function reviewWithAi(
   filename: string,
-  code: string
+  code: string,
+  options?: AiReviewOptions
 ): Promise<Finding[]> {
   const apiKey = process.env.GROQ_API_KEY;
 
@@ -129,6 +153,7 @@ export async function reviewWithAi(
 
   const client = new Groq({ apiKey });
   const model = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
+  const contextBlock = formatContextForPrompt(options?.contextPackage);
 
   const completion = await client.chat.completions.create({
     model,
@@ -166,7 +191,7 @@ Filename: ${filename}
 
 <source>
 ${code}
-</source>`
+</source>${contextBlock}`
       }
     ],
     response_format: { type: "json_object" }

@@ -56,6 +56,9 @@ export const FeedbackStateSchema = z.enum([
 ]);
 export type FeedbackState = z.infer<typeof FeedbackStateSchema>;
 
+export const DiffScopeSchema = z.enum(["added", "context", "unchanged"]);
+export type DiffScope = z.infer<typeof DiffScopeSchema>;
+
 export const PrRiskLevelSchema = z.enum(["Low", "Medium", "High", "Critical"]);
 export type PrRiskLevel = z.infer<typeof PrRiskLevelSchema>;
 
@@ -102,6 +105,10 @@ export const FindingSchema = z
     model: z.string().min(1).optional(),
     promptVersion: z.string().min(1).optional(),
     feedbackState: FeedbackStateSchema.optional(),
+    diffScope: DiffScopeSchema.optional(),
+    preExisting: z.boolean().optional(),
+    inlineCommentLine: z.number().int().positive().optional(),
+    analyzer: z.string().min(1).optional(),
     metadata: FindingMetadataSchema.optional()
   })
   .superRefine((data, ctx) => {
@@ -171,6 +178,10 @@ export interface Finding {
   model?: string | undefined;
   promptVersion?: string | undefined;
   feedbackState?: FeedbackState | undefined;
+  diffScope?: DiffScope | undefined;
+  preExisting?: boolean | undefined;
+  inlineCommentLine?: number | undefined;
+  analyzer?: string | undefined;
   metadata?: FindingMetadata | undefined;
 }
 
