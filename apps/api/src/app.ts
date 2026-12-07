@@ -11,9 +11,14 @@ import {
   ReviewRequestSchema,
   type ReviewOptions
 } from "@review-bot/review-engine";
+import {
+  githubWebhookPlugin,
+  type GitHubWebhookPluginOptions
+} from "./github/index.js";
 
 export interface BuildAppOptions {
   reviewOptions?: ReviewOptions | undefined;
+  webhookOptions?: GitHubWebhookPluginOptions | undefined;
 }
 
 const MAX_DIFF_FILES = 200;
@@ -107,6 +112,8 @@ export async function buildApp(
   });
 
   app.get("/health", async () => ({ status: "ok" }));
+
+  await app.register(githubWebhookPlugin, options?.webhookOptions ?? {});
 
   app.post("/api/review", async (request, reply) => {
     const parsed = ReviewRequestSchema.safeParse(request.body);

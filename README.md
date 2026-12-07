@@ -131,6 +131,28 @@ Environment variables (`.env`, never commit actual secrets):
 - `GROQ_MODEL`: Optional Groq model override (default `openai/gpt-oss-120b`).
 - `REVIEW_MIN_CONFIDENCE`: Optional confidence threshold `[0, 1]` (default `0.5`).
 - `REVIEW_MAX_COMMENTS`: Optional presentation comment cap (default `25`).
+- `GITHUB_APP_ID`: GitHub App numeric ID (Stage 3).
+- `GITHUB_PRIVATE_KEY`: GitHub App PEM private key (supports multi-line, `\n`-escaped, or base64-encoded PEM).
+- `GITHUB_WEBHOOK_SECRET`: Shared HMAC-SHA256 webhook secret configured in your GitHub App settings.
+- `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`: Optional GitHub App OAuth client credentials.
+
+### `POST /api/webhooks/github` (GitHub App Webhook Receiver — Stage 3 Milestone 3)
+
+- **Required headers:**
+  - `Content-Type: application/json`
+  - `X-Hub-Signature-256: sha256=<hex>`
+  - `X-GitHub-Event`: Event name (`pull_request`, `installation`, or `installation_repositories`)
+  - `X-GitHub-Delivery`: Unique GitHub delivery ID
+- **Supported events & actions:**
+  - `pull_request`: `opened`, `synchronize`, `reopened`, `ready_for_review`, `closed`
+  - `installation`: `created`, `deleted`, `suspend`, `unsuspend`, `new_permissions_accepted`
+  - `installation_repositories`: `added`, `removed`
+- **Security verification:**
+  - An encapsulated Fastify JSON parser preserves the exact raw `Buffer` bytes exclusively for `/api/webhooks/github` without altering `/api/review` or `/api/review/diff`.
+  - `X-Hub-Signature-256` is verified against the raw bytes using HMAC-SHA256 with `GITHUB_WEBHOOK_SECRET` and `crypto.timingSafeEqual` before parsing JSON or trusting any payload fields.
+  - Payload structures, repository/owner identifiers, installation IDs, and SHAs are strictly validated with Zod; webhook secrets, signatures, and raw payloads are never logged.
+  - Accepted non-duplicate events return `202 Accepted` immediately; unsupported events/actions return `202` with `status: "ignored"` without invoking downstream handlers.
+- **Current Stage 3 Milestone 3 limitation:** Delivery ID deduplication uses a bounded in-memory store (process-local, max 10,000 entries / 24h TTL) and accepted events pass to an injectable in-memory handler (`durableQueue: false`). Durable Redis/BullMQ queuing and PostgreSQL persistence will be added in Milestones 4–5.
 
 ---
 
@@ -151,4 +173,4 @@ npm run build
 - **Path validation**: Requests reject `..`, null bytes, drive-letter paths, and absolute paths.
 - **Partial call graphs**: Static AST analysis cannot completely resolve dynamic imports (`import(expr)`), reflection, or missing third-party packages; these limitations are surfaced explicitly.
 - **Unmeasured metrics**: Testing and Performance Code Strength dimensions remain `unavailable` until real test/benchmark signals are supplied in Phase 3+.
-- **Prototype scope**: GitHub App webhook verification, repository cloning, and inline PR comment posting belong to Phase 3.
+- **Stage 3 status (Milestones 2–3):** GitHub App authentication, installation token caching, Octokit PR/diff/file retrieval, and raw-body HMAC-SHA256 webhook verification are implemented. Durable Redis/BullMQ queuing, PostgreSQL persistence, automated PR review publishing, Check Runs, and Docker sandboxing are pending upcoming Stage 3 milestones.
