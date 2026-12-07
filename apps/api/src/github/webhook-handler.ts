@@ -1,21 +1,34 @@
+import {
+  QueueUnavailableError,
+  type EnqueueResult,
+  type ReviewQueueManager
+} from "../queue/index.js";
 import type { NormalizedWebhookEvent } from "./webhook-validator.js";
+
+export interface WebhookHandleResult {
+  queued: boolean;
+  jobId?: string | undefined;
+  queueName?: string | undefined;
+  duplicateJob?: boolean | undefined;
+}
 
 /**
  * Injectable handler interface for validated GitHub webhook events.
- *
- * TEMPORARY MILESTONE 3 BOUNDARY:
- * Durable Redis/BullMQ queuing and PostgreSQL persistence belong to Milestones 4–5.
- * Events acknowledged here are NOT durably persisted yet; downstream queue/worker
- * implementations will plug into this interface in later milestones.
  */
 export interface WebhookEventHandler {
-  handle(event: NormalizedWebhookEvent): Promise<void> | void;
+  handle(
+    event: NormalizedWebhookEvent
+  ): Promise<WebhookHandleResult | void> | WebhookHandleResult | void;
 }
 
 export interface DeliveryDeduplicationStore {
+  /** Check whether `deliveryId` has already been processed (without marking it). */
+  hasSeen(deliveryId: string): boolean;
+  /** Record `deliveryId` as successfully accepted. */
+  markSeen(deliveryId: string): void;
   /**
-   * Record `deliveryId` if unseen. Returns `true` if this deliveryId was ALREADY seen
-   * (duplicate), or `false` if this is the first time seeing it.
+   * Atomically check and mark `deliveryId`.
+   * Returns `true` if already seen, `false` otherwise.
    */
   markAndCheckDuplicate(deliveryId: string): boolean;
   size(): number;
@@ -54,38 +67,44 @@ export function createInMemoryDeliveryStore(
       if (expiresAt <= currentMs) {
         entries.delete(id);
       } else {
-        // Since TTL is uniform and entries are ordered by insertion time, stop at first active entry.
         break;
       }
     }
   }
 
-  return {
-    markAndCheckDuplicate(deliveryId: string): boolean {
-      const currentMs = now();
-      pruneExpired(currentMs);
+  function hasSeen(deliveryId: string): boolean {
+    const currentMs = now();
+    pruneExpired(currentMs);
+    const existingExpiry = entries.get(deliveryId);
+    return existingExpiry !== undefined && existingExpiry > currentMs;
+  }
 
-      const existingExpiry = entries.get(deliveryId);
-      if (existingExpiry !== undefined && existingExpiry > currentMs) {
+  function markSeen(deliveryId: string): void {
+    const currentMs = now();
+    pruneExpired(currentMs);
+    if (!entries.has(deliveryId) && entries.size >= maxEntries) {
+      const oldestKey = entries.keys().next().value;
+      if (oldestKey !== undefined) {
+        entries.delete(oldestKey);
+      }
+    }
+    entries.set(deliveryId, currentMs + ttlMs);
+  }
+
+  return {
+    hasSeen,
+    markSeen,
+    markAndCheckDuplicate(deliveryId: string): boolean {
+      if (hasSeen(deliveryId)) {
         return true;
       }
-
-      if (entries.size >= maxEntries) {
-        const oldestKey = entries.keys().next().value;
-        if (oldestKey !== undefined) {
-          entries.delete(oldestKey);
-        }
-      }
-
-      entries.set(deliveryId, currentMs + ttlMs);
+      markSeen(deliveryId);
       return false;
     },
-
     size(): number {
       pruneExpired(now());
       return entries.size;
     },
-
     clear(): void {
       entries.clear();
     }
@@ -93,13 +112,38 @@ export function createInMemoryDeliveryStore(
 }
 
 /**
- * Default Milestone 3 acknowledgement handler.
- * Performs no AI review or GitHub API calls inside the HTTP request path.
+ * Queue-backed webhook handler using Redis/BullMQ.
  */
-export function createDefaultWebhookHandler(): WebhookEventHandler {
+export function createQueueWebhookHandler(
+  queueManager: ReviewQueueManager
+): WebhookEventHandler {
   return {
-    handle(_event: NormalizedWebhookEvent): void {
-      // Intentionally a fast no-op until BullMQ queue injection in Milestone 4.
+    async handle(
+      event: NormalizedWebhookEvent
+    ): Promise<WebhookHandleResult> {
+      const result: EnqueueResult =
+        await queueManager.enqueueWebhookEvent(event);
+      return {
+        queued: result.enqueued || result.duplicateJob,
+        jobId: result.jobId,
+        queueName: result.queueName,
+        duplicateJob: result.duplicateJob
+      };
+    }
+  };
+}
+
+/**
+ * Fail-closed handler used when REDIS_URL is not configured.
+ * Never pretends an event was durably queued when Redis is absent.
+ */
+export function createUnavailableQueueHandler(): WebhookEventHandler {
+  return {
+    handle(): never {
+      throw new QueueUnavailableError(
+        "Redis queue is not configured (REDIS_URL is missing).",
+        "QUEUE_NOT_CONFIGURED"
+      );
     }
   };
 }

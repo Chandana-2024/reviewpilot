@@ -1,11 +1,12 @@
 import type { FastifyInstance, FastifyPluginAsync, FastifyRequest } from "fastify";
+import { QueueUnavailableError } from "../queue/index.js";
+import { redactGitHubSecrets } from "./github-types.js";
 import {
-  createDefaultWebhookHandler,
   createInMemoryDeliveryStore,
+  createUnavailableQueueHandler,
   type DeliveryDeduplicationStore,
   type WebhookEventHandler
 } from "./webhook-handler.js";
-import { redactGitHubSecrets } from "./github-types.js";
 import {
   validateAndNormalizeWebhookPayload,
   validateWebhookHeaders,
@@ -39,7 +40,7 @@ export const githubWebhookPlugin: FastifyPluginAsync<
     options.maxBodyBytes ?? DEFAULT_MAX_WEBHOOK_BODY_BYTES
   );
   const eventHandler =
-    options.eventHandler ?? createDefaultWebhookHandler();
+    options.eventHandler ?? createUnavailableQueueHandler();
   const dedupStore =
     options.dedupStore ?? createInMemoryDeliveryStore();
 
@@ -138,11 +139,9 @@ export const githubWebhookPlugin: FastifyPluginAsync<
       });
     }
 
-    // 5. Process-local bounded duplicate delivery check.
-    const isDuplicate = dedupStore.markAndCheckDuplicate(
-      headerResult.deliveryId
-    );
-    if (isDuplicate) {
+    // 5. Check delivery ID deduplication BEFORE enqueueing, but ONLY mark as seen
+    //    AFTER queue insertion succeeds so failed queue calls can be retried by GitHub.
+    if (dedupStore.hasSeen(headerResult.deliveryId)) {
       return reply.code(202).send({
         accepted: false,
         status: "duplicate",
@@ -152,11 +151,43 @@ export const githubWebhookPlugin: FastifyPluginAsync<
       });
     }
 
-    // 6. Hand off normalized event to injectable handler and acknowledge quickly.
-    // Note: Durable Redis/BullMQ queuing belongs to Milestone 4.
+    // 6. Enqueue normalized job into BullMQ and return 202 ONLY after enqueue succeeds.
     try {
-      await eventHandler.handle(validation.normalized);
+      const handleResult = await eventHandler.handle(validation.normalized);
+      dedupStore.markSeen(headerResult.deliveryId);
+
+      return reply.code(202).send({
+        accepted: true,
+        status: "accepted",
+        deliveryId: headerResult.deliveryId,
+        event: validation.normalized.event,
+        action: validation.normalized.action,
+        queued: handleResult ? handleResult.queued : false,
+        durableQueue: handleResult ? handleResult.queued : false,
+        ...(handleResult?.jobId ? { jobId: handleResult.jobId } : {}),
+        ...(handleResult?.queueName
+          ? { queueName: handleResult.queueName }
+          : {}),
+        ...(handleResult?.duplicateJob !== undefined
+          ? { duplicateJob: handleResult.duplicateJob }
+          : {})
+      });
     } catch (error) {
+      if (error instanceof QueueUnavailableError) {
+        request.log.warn(
+          {
+            deliveryId: headerResult.deliveryId,
+            event: headerResult.event,
+            code: error.code
+          },
+          "Review queue unavailable; webhook not marked delivered so GitHub can retry."
+        );
+        return reply.code(503).send({
+          error: "Review queue is currently unavailable; please retry.",
+          code: error.code
+        });
+      }
+
       const msg = error instanceof Error ? error.message : String(error);
       request.log.warn(
         {
@@ -167,18 +198,9 @@ export const githubWebhookPlugin: FastifyPluginAsync<
         "Webhook event handler failed."
       );
       return reply.code(500).send({
-        error: "Failed to process accepted webhook event.",
+        error: "Failed to enqueue webhook event.",
         code: "HANDLER_ERROR"
       });
     }
-
-    return reply.code(202).send({
-      accepted: true,
-      status: "accepted",
-      deliveryId: headerResult.deliveryId,
-      event: validation.normalized.event,
-      action: validation.normalized.action,
-      durableQueue: false
-    });
   });
 };

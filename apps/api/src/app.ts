@@ -12,13 +12,20 @@ import {
   type ReviewOptions
 } from "@review-bot/review-engine";
 import {
+  createQueueWebhookHandler,
   githubWebhookPlugin,
   type GitHubWebhookPluginOptions
 } from "./github/index.js";
+import {
+  createReviewQueueManager,
+  loadQueueConfigFromEnv,
+  type ReviewQueueManager
+} from "./queue/index.js";
 
 export interface BuildAppOptions {
   reviewOptions?: ReviewOptions | undefined;
   webhookOptions?: GitHubWebhookPluginOptions | undefined;
+  queueManager?: ReviewQueueManager | undefined;
 }
 
 const MAX_DIFF_FILES = 200;
@@ -113,7 +120,39 @@ export async function buildApp(
 
   app.get("/health", async () => ({ status: "ok" }));
 
-  await app.register(githubWebhookPlugin, options?.webhookOptions ?? {});
+  let ownedQueueManager: ReviewQueueManager | undefined;
+  let webhookOptions: GitHubWebhookPluginOptions =
+    options?.webhookOptions ?? {};
+
+  if (!webhookOptions.eventHandler) {
+    if (options?.queueManager) {
+      webhookOptions = {
+        ...webhookOptions,
+        eventHandler: createQueueWebhookHandler(options.queueManager)
+      };
+    } else {
+      const queueConfig = loadQueueConfigFromEnv();
+      if (queueConfig) {
+        ownedQueueManager = createReviewQueueManager(queueConfig, {
+          onRedisError: (safeMessage) => {
+            app.log.warn({ redisError: safeMessage }, "Redis queue error");
+          }
+        });
+        webhookOptions = {
+          ...webhookOptions,
+          eventHandler: createQueueWebhookHandler(ownedQueueManager)
+        };
+      }
+    }
+  }
+
+  if (ownedQueueManager) {
+    app.addHook("onClose", async () => {
+      await ownedQueueManager?.close();
+    });
+  }
+
+  await app.register(githubWebhookPlugin, webhookOptions);
 
   app.post("/api/review", async (request, reply) => {
     const parsed = ReviewRequestSchema.safeParse(request.body);
