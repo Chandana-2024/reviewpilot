@@ -12,10 +12,17 @@ import {
   type ReviewOptions
 } from "@review-bot/review-engine";
 import {
+  createPersistedWebhookHandler,
   createQueueWebhookHandler,
   githubWebhookPlugin,
   type GitHubWebhookPluginOptions
 } from "./github/index.js";
+import {
+  createPersistenceUnit,
+  createPrismaClient,
+  loadDatabaseConfigFromEnv,
+  type PersistenceUnit
+} from "./db/index.js";
 import {
   createReviewQueueManager,
   loadQueueConfigFromEnv,
@@ -25,6 +32,7 @@ import {
 export interface BuildAppOptions {
   reviewOptions?: ReviewOptions | undefined;
   webhookOptions?: GitHubWebhookPluginOptions | undefined;
+  persistence?: PersistenceUnit | undefined;
   queueManager?: ReviewQueueManager | undefined;
 }
 
@@ -120,34 +128,53 @@ export async function buildApp(
 
   app.get("/health", async () => ({ status: "ok" }));
 
+  let ownedPersistence: PersistenceUnit | undefined;
   let ownedQueueManager: ReviewQueueManager | undefined;
   let webhookOptions: GitHubWebhookPluginOptions =
     options?.webhookOptions ?? {};
 
   if (!webhookOptions.eventHandler) {
-    if (options?.queueManager) {
+    if (options?.persistence) {
       webhookOptions = {
         ...webhookOptions,
-        eventHandler: createQueueWebhookHandler(options.queueManager)
+        useInMemoryDedup: false,
+        eventHandler: createPersistedWebhookHandler(options.persistence)
       };
     } else {
-      const queueConfig = loadQueueConfigFromEnv();
-      if (queueConfig) {
-        ownedQueueManager = createReviewQueueManager(queueConfig, {
-          onRedisError: (safeMessage) => {
-            app.log.warn({ redisError: safeMessage }, "Redis queue error");
-          }
-        });
+      const dbConfig = loadDatabaseConfigFromEnv();
+      if (dbConfig) {
+        const prisma = createPrismaClient(dbConfig);
+        ownedPersistence = createPersistenceUnit(prisma);
         webhookOptions = {
           ...webhookOptions,
-          eventHandler: createQueueWebhookHandler(ownedQueueManager)
+          useInMemoryDedup: false,
+          eventHandler: createPersistedWebhookHandler(ownedPersistence)
         };
+      } else if (options?.queueManager) {
+        webhookOptions = {
+          ...webhookOptions,
+          eventHandler: createQueueWebhookHandler(options.queueManager)
+        };
+      } else {
+        const queueConfig = loadQueueConfigFromEnv();
+        if (queueConfig) {
+          ownedQueueManager = createReviewQueueManager(queueConfig, {
+            onRedisError: (safeMessage) => {
+              app.log.warn({ redisError: safeMessage }, "Redis queue error");
+            }
+          });
+          webhookOptions = {
+            ...webhookOptions,
+            eventHandler: createQueueWebhookHandler(ownedQueueManager)
+          };
+        }
       }
     }
   }
 
-  if (ownedQueueManager) {
+  if (ownedPersistence || ownedQueueManager) {
     app.addHook("onClose", async () => {
+      await ownedPersistence?.close();
       await ownedQueueManager?.close();
     });
   }

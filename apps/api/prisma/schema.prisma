@@ -1,0 +1,119 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum InstallationStatus {
+  ACTIVE
+  SUSPENDED
+  DELETED
+}
+
+enum WebhookDeliveryStatus {
+  RECEIVED
+  PROCESSED
+  IGNORED
+  FAILED
+}
+
+enum ReviewJobStatus {
+  RECEIVED
+  PENDING
+  QUEUED
+  PROCESSING
+  COMPLETED
+  FAILED
+  SUPERSEDED
+}
+
+enum OutboxEventStatus {
+  PENDING
+  DISPATCHED
+  FAILED
+}
+
+model Installation {
+  id             String             @id @default(cuid())
+  installationId Int                @unique
+  accountLogin   String
+  accountType    String
+  status         InstallationStatus @default(ACTIVE)
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  deletedAt      DateTime?
+
+  webhookDeliveries WebhookDelivery[]
+  reviewJobs        ReviewJob[]
+
+  @@index([status])
+  @@index([accountLogin])
+}
+
+model WebhookDelivery {
+  id                  String                @id @default(cuid())
+  deliveryId          String                @unique
+  event               String
+  action              String
+  installationId      Int
+  repositoryId        Int?
+  pullRequestNumber   Int?
+  headSha             String?
+  status              WebhookDeliveryStatus @default(RECEIVED)
+  receivedAt          DateTime              @default(now())
+  processedAt         DateTime?
+  errorCode           String?
+  installationRefId   String?
+  installation        Installation?         @relation(fields: [installationRefId], references: [id], onDelete: SetNull)
+
+  @@index([installationId, receivedAt])
+  @@index([event, action])
+  @@index([status])
+}
+
+model ReviewJob {
+  id                  String          @id @default(cuid())
+  jobId               String          @unique
+  installationId      Int
+  repositoryId        Int
+  repositoryOwner     String
+  repositoryName      String
+  pullRequestNumber   Int
+  baseSha             String
+  headSha             String
+  status              ReviewJobStatus @default(RECEIVED)
+  attempts            Int             @default(0)
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+  startedAt           DateTime?
+  completedAt         DateTime?
+  errorCode           String?
+  installationRefId   String?
+  installation        Installation?   @relation(fields: [installationRefId], references: [id], onDelete: SetNull)
+  outboxEvents        OutboxEvent[]
+
+  @@index([installationId, repositoryId, pullRequestNumber])
+  @@index([repositoryId, pullRequestNumber, createdAt])
+  @@index([status, createdAt])
+  @@index([headSha])
+}
+
+model OutboxEvent {
+  id          String            @id @default(cuid())
+  eventType   String
+  aggregateId String
+  payload     Json
+  status      OutboxEventStatus @default(PENDING)
+  attempts    Int               @default(0)
+  createdAt   DateTime          @default(now())
+  processedAt DateTime?
+  lastError   String?
+  reviewJobId String?
+  reviewJob   ReviewJob?        @relation(fields: [reviewJobId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([aggregateId])
+}

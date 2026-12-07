@@ -137,6 +137,7 @@ Environment variables (`.env`, never commit actual secrets):
 - `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`: Optional GitHub App OAuth client credentials.
 - `REDIS_URL`: Redis connection URL (`redis://...` or `rediss://...`) for BullMQ job queuing.
 - `QUEUE_MAX_ATTEMPTS` / `QUEUE_BACKOFF_DELAY_MS` / `QUEUE_JOB_TIMEOUT_MS`: Optional BullMQ retry, exponential backoff, and job lock timeout settings.
+- `DATABASE_URL`: PostgreSQL connection string (`postgresql://user:password@host:5432/reviewpilot?schema=public`) for Prisma persistence.
 
 ### `POST /api/webhooks/github` (GitHub App Webhook Receiver — Stage 3 Milestone 3)
 
@@ -176,6 +177,28 @@ docker exec -it reviewpilot-redis redis-cli ping
 $env:REDIS_LIVE_TEST_URL="redis://127.0.0.1:6379"; npm test --workspace @review-bot/api
 ```
 
+### Local PostgreSQL & Prisma Setup (Windows)
+
+PostgreSQL is not bundled with ReviewPilot. When `DATABASE_URL` is configured, webhooks use Prisma's Transactional Outbox pattern (`WebhookDelivery`, `ReviewJob`, `Installation`, and `OutboxEvent` committed in one PostgreSQL transaction) instead of in-memory deduplication.
+
+1. **Option A — Docker Desktop:**
+   ```powershell
+   docker run -d --name reviewpilot-postgres -e POSTGRES_USER=reviewpilot -e POSTGRES_PASSWORD=reviewpilot_dev -e POSTGRES_DB=reviewpilot -p 5432:5432 postgres:16-alpine
+   ```
+2. **Option B — Local PostgreSQL Installer or Managed PostgreSQL:**
+   Create a database named `reviewpilot` and set `DATABASE_URL` in `.env` (never commit `.env`):
+   ```powershell
+   $env:DATABASE_URL="postgresql://reviewpilot:reviewpilot_dev@127.0.0.1:5432/reviewpilot?schema=public"
+   ```
+3. **Generate Prisma Client, run migrations, and verify connectivity:**
+   ```powershell
+   npm run db:generate
+   npm run db:migrate
+   Test-NetConnection -ComputerName 127.0.0.1 -Port 5432
+   # Run optional live PostgreSQL integration test:
+   $env:DATABASE_LIVE_TEST_URL="postgresql://reviewpilot:reviewpilot_dev@127.0.0.1:5432/reviewpilot?schema=public"; npm test --workspace @review-bot/api
+   ```
+
 ---
 
 ## Verification
@@ -195,4 +218,4 @@ npm run build
 - **Path validation**: Requests reject `..`, null bytes, drive-letter paths, and absolute paths.
 - **Partial call graphs**: Static AST analysis cannot completely resolve dynamic imports (`import(expr)`), reflection, or missing third-party packages; these limitations are surfaced explicitly.
 - **Unmeasured metrics**: Testing and Performance Code Strength dimensions remain `unavailable` until real test/benchmark signals are supplied in Phase 3+.
-- **Stage 3 status (Milestones 2–4):** GitHub App authentication, installation token caching, Octokit PR/diff/file retrieval, raw-body HMAC-SHA256 webhook verification, and Redis-backed BullMQ queuing are implemented. PostgreSQL/Prisma persistence, full production worker execution, automated PR review publishing, Check Runs, and Docker sandboxing are pending upcoming Stage 3 milestones.
+- **Stage 3 status (Milestones 2–5):** GitHub App authentication, installation token caching, Octokit PR/diff/file retrieval, raw-body HMAC-SHA256 webhook verification, Redis-backed BullMQ queuing, and PostgreSQL/Prisma persistence (Transactional Outbox) are implemented. Outbox dispatching, full production background worker execution, automated PR review publishing, Check Runs, and Docker sandboxing are pending upcoming Stage 3 milestones.

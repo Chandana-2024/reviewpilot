@@ -1,3 +1,4 @@
+import type { PersistenceUnit } from "../db/index.js";
 import {
   QueueUnavailableError,
   type EnqueueResult,
@@ -7,7 +8,10 @@ import type { NormalizedWebhookEvent } from "./webhook-validator.js";
 
 export interface WebhookHandleResult {
   queued: boolean;
+  persisted?: boolean | undefined;
+  duplicate?: boolean | undefined;
   jobId?: string | undefined;
+  outboxEventId?: string | undefined;
   queueName?: string | undefined;
   duplicateJob?: boolean | undefined;
 }
@@ -46,11 +50,7 @@ export interface InMemoryDeliveryStoreOptions {
 
 /**
  * Process-local bounded in-memory delivery ID deduplication store.
- * Prevents duplicate delivery processing within the current API process without
- * unbounded memory growth.
- *
- * Limitation: Because this store is in-memory, deduplication does not survive
- * process restarts or span multiple API instances until Milestone 5 (PostgreSQL).
+ * Serves as a secondary fast-path cache when PostgreSQL persistence is active.
  */
 export function createInMemoryDeliveryStore(
   options?: InMemoryDeliveryStoreOptions
@@ -59,7 +59,6 @@ export function createInMemoryDeliveryStore(
   const ttlMs = Math.max(1000, options?.ttlMs ?? 24 * 60 * 60 * 1000);
   const now = options?.now ?? (() => Date.now());
 
-  // JS Map preserves insertion order so oldest keys are evicted first.
   const entries = new Map<string, number>();
 
   function pruneExpired(currentMs: number): void {
@@ -112,7 +111,33 @@ export function createInMemoryDeliveryStore(
 }
 
 /**
- * Queue-backed webhook handler using Redis/BullMQ.
+ * Database-backed webhook handler using PostgreSQL + Prisma Transactional Outbox.
+ * Persists WebhookDelivery, ReviewJob/Installation, and OutboxEvent atomically.
+ */
+export function createPersistedWebhookHandler(
+  persistence: PersistenceUnit
+): WebhookEventHandler {
+  return {
+    async handle(
+      event: NormalizedWebhookEvent
+    ): Promise<WebhookHandleResult> {
+      const result = await persistence.recordWebhookDeliveryWithOutbox(event);
+      return {
+        queued: false,
+        persisted: !result.duplicateDelivery,
+        duplicate: result.duplicateDelivery,
+        duplicateJob: result.duplicateJob,
+        ...(result.jobId ? { jobId: result.jobId } : {}),
+        ...(result.outboxEventId
+          ? { outboxEventId: result.outboxEventId }
+          : {})
+      };
+    }
+  };
+}
+
+/**
+ * Queue-backed webhook handler using Redis/BullMQ directly (when DB is omitted).
  */
 export function createQueueWebhookHandler(
   queueManager: ReviewQueueManager
@@ -134,14 +159,13 @@ export function createQueueWebhookHandler(
 }
 
 /**
- * Fail-closed handler used when REDIS_URL is not configured.
- * Never pretends an event was durably queued when Redis is absent.
+ * Fail-closed handler used when neither PostgreSQL nor Redis is configured.
  */
 export function createUnavailableQueueHandler(): WebhookEventHandler {
   return {
     handle(): never {
       throw new QueueUnavailableError(
-        "Redis queue is not configured (REDIS_URL is missing).",
+        "Persistence/queue is not configured (DATABASE_URL or REDIS_URL is missing).",
         "QUEUE_NOT_CONFIGURED"
       );
     }

@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyPluginAsync, FastifyRequest } from "fastify";
+import { DatabaseUnavailableError } from "../db/index.js";
 import { QueueUnavailableError } from "../queue/index.js";
 import { redactGitHubSecrets } from "./github-types.js";
 import {
@@ -22,8 +23,10 @@ export interface GitHubWebhookPluginOptions {
   maxBodyBytes?: number | undefined;
   /** Injectable event handler invoked for validated, non-duplicate events. */
   eventHandler?: WebhookEventHandler | undefined;
-  /** Injectable bounded delivery deduplication store. */
+  /** Injectable delivery deduplication store (secondary when DB unique constraint is active). */
   dedupStore?: DeliveryDeduplicationStore | undefined;
+  /** Set false to always consult DB unique constraint instead of skipping via process-local cache. */
+  useInMemoryDedup?: boolean | undefined;
 }
 
 /**
@@ -43,9 +46,8 @@ export const githubWebhookPlugin: FastifyPluginAsync<
     options.eventHandler ?? createUnavailableQueueHandler();
   const dedupStore =
     options.dedupStore ?? createInMemoryDeliveryStore();
+  const useInMemoryDedup = options.useInMemoryDedup ?? true;
 
-  // Preserve original raw bytes without re-serializing JSON.
-  // Scoped strictly to this Fastify plugin encapsulation context.
   fastify.addContentTypeParser(
     "application/json",
     { parseAs: "buffer", bodyLimit: maxBodyBytes },
@@ -139,9 +141,8 @@ export const githubWebhookPlugin: FastifyPluginAsync<
       });
     }
 
-    // 5. Check delivery ID deduplication BEFORE enqueueing, but ONLY mark as seen
-    //    AFTER queue insertion succeeds so failed queue calls can be retried by GitHub.
-    if (dedupStore.hasSeen(headerResult.deliveryId)) {
+    // 5. Optional fast-path process-local check (DB unique constraint remains authoritative when enabled).
+    if (useInMemoryDedup && dedupStore.hasSeen(headerResult.deliveryId)) {
       return reply.code(202).send({
         accepted: false,
         status: "duplicate",
@@ -151,10 +152,26 @@ export const githubWebhookPlugin: FastifyPluginAsync<
       });
     }
 
-    // 6. Enqueue normalized job into BullMQ and return 202 ONLY after enqueue succeeds.
+    // 6. Persist via transactional outbox (or queue) and return 202 ONLY after commit/enqueue succeeds.
     try {
       const handleResult = await eventHandler.handle(validation.normalized);
-      dedupStore.markSeen(headerResult.deliveryId);
+
+      if (handleResult?.duplicate) {
+        if (useInMemoryDedup) {
+          dedupStore.markSeen(headerResult.deliveryId);
+        }
+        return reply.code(202).send({
+          accepted: false,
+          status: "duplicate",
+          duplicate: true,
+          event: headerResult.event,
+          deliveryId: headerResult.deliveryId
+        });
+      }
+
+      if (useInMemoryDedup) {
+        dedupStore.markSeen(headerResult.deliveryId);
+      }
 
       return reply.code(202).send({
         accepted: true,
@@ -164,7 +181,11 @@ export const githubWebhookPlugin: FastifyPluginAsync<
         action: validation.normalized.action,
         queued: handleResult ? handleResult.queued : false,
         durableQueue: handleResult ? handleResult.queued : false,
+        persisted: handleResult?.persisted ?? false,
         ...(handleResult?.jobId ? { jobId: handleResult.jobId } : {}),
+        ...(handleResult?.outboxEventId
+          ? { outboxEventId: handleResult.outboxEventId }
+          : {}),
         ...(handleResult?.queueName
           ? { queueName: handleResult.queueName }
           : {}),
@@ -173,6 +194,21 @@ export const githubWebhookPlugin: FastifyPluginAsync<
           : {})
       });
     } catch (error) {
+      if (error instanceof DatabaseUnavailableError) {
+        request.log.warn(
+          {
+            deliveryId: headerResult.deliveryId,
+            event: headerResult.event,
+            code: error.code
+          },
+          "PostgreSQL persistence unavailable; webhook not acknowledged so GitHub can retry."
+        );
+        return reply.code(503).send({
+          error: "Database persistence is currently unavailable; please retry.",
+          code: error.code
+        });
+      }
+
       if (error instanceof QueueUnavailableError) {
         request.log.warn(
           {
@@ -198,7 +234,7 @@ export const githubWebhookPlugin: FastifyPluginAsync<
         "Webhook event handler failed."
       );
       return reply.code(500).send({
-        error: "Failed to enqueue webhook event.",
+        error: "Failed to persist or enqueue webhook event.",
         code: "HANDLER_ERROR"
       });
     }
