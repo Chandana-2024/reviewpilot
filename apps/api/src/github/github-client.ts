@@ -5,8 +5,12 @@ import {
   GitHubApiError,
   redactGitHubSecrets,
   type GitHubApiErrorCode,
+  type GitHubCreatedReview,
   type GitHubInstallationInfo,
+  type GitHubIssueComment,
   type GitHubPullRequestInfo,
+  type GitHubPullRequestReviewComment,
+  type GitHubPullRequestReviewCommentInput,
   type GitHubRateLimitInfo,
   type GitHubRepositoryInfo
 } from "./github-types.js";
@@ -37,6 +41,69 @@ export interface OctokitLike {
         pull_number: number;
         mediaType?: { format?: string };
       }): Promise<{ data: unknown }>;
+      createReview?(params: {
+        owner: string;
+        repo: string;
+        pull_number: number;
+        commit_id?: string;
+        body?: string;
+        event?: "COMMENT" | "APPROVE" | "REQUEST_CHANGES";
+        comments?: Array<{
+          path: string;
+          line: number;
+          side: "RIGHT" | "LEFT";
+          body: string;
+        }>;
+      }): Promise<{ data: Record<string, unknown> }>;
+      listReviewComments?(params: {
+        owner: string;
+        repo: string;
+        pull_number: number;
+        per_page?: number;
+        page?: number;
+      }): Promise<{ data: Array<Record<string, unknown>> }>;
+      createReviewComment?(params: {
+        owner: string;
+        repo: string;
+        pull_number: number;
+        commit_id: string;
+        path: string;
+        line: number;
+        side: "RIGHT" | "LEFT";
+        body: string;
+      }): Promise<{ data: Record<string, unknown> }>;
+      updateReviewComment?(params: {
+        owner: string;
+        repo: string;
+        comment_id: number;
+        body: string;
+      }): Promise<{ data: Record<string, unknown> }>;
+      deleteReviewComment?(params: {
+        owner: string;
+        repo: string;
+        comment_id: number;
+      }): Promise<unknown>;
+    };
+    issues?: {
+      listComments(params: {
+        owner: string;
+        repo: string;
+        issue_number: number;
+        per_page?: number;
+        page?: number;
+      }): Promise<{ data: Array<Record<string, unknown>> }>;
+      createComment(params: {
+        owner: string;
+        repo: string;
+        issue_number: number;
+        body: string;
+      }): Promise<{ data: Record<string, unknown> }>;
+      updateComment(params: {
+        owner: string;
+        repo: string;
+        comment_id: number;
+        body: string;
+      }): Promise<{ data: Record<string, unknown> }>;
     };
   };
 }
@@ -84,6 +151,61 @@ export interface GitHubInstallationClient {
     filePath: string,
     ref: string
   ): Promise<string | null>;
+  listPullRequestReviewComments(
+    owner: string,
+    repo: string,
+    pullNumber: number
+  ): Promise<GitHubPullRequestReviewComment[]>;
+  createPullRequestReview(
+    owner: string,
+    repo: string,
+    pullNumber: number,
+    params: {
+      commitId: string;
+      body: string;
+      comments: GitHubPullRequestReviewCommentInput[];
+    }
+  ): Promise<GitHubCreatedReview>;
+  createPullRequestReviewComment(
+    owner: string,
+    repo: string,
+    pullNumber: number,
+    params: {
+      commitId: string;
+      path: string;
+      line: number;
+      side: "RIGHT";
+      body: string;
+    }
+  ): Promise<GitHubPullRequestReviewComment>;
+  updatePullRequestReviewComment(
+    owner: string,
+    repo: string,
+    commentId: string,
+    body: string
+  ): Promise<GitHubPullRequestReviewComment>;
+  deletePullRequestReviewComment(
+    owner: string,
+    repo: string,
+    commentId: string
+  ): Promise<void>;
+  listIssueComments(
+    owner: string,
+    repo: string,
+    issueNumber: number
+  ): Promise<GitHubIssueComment[]>;
+  createIssueComment(
+    owner: string,
+    repo: string,
+    issueNumber: number,
+    body: string
+  ): Promise<GitHubIssueComment>;
+  updateIssueComment(
+    owner: string,
+    repo: string,
+    commentId: string,
+    body: string
+  ): Promise<GitHubIssueComment>;
 }
 
 const MAX_FILE_BYTES = 256 * 1024;
@@ -109,8 +231,18 @@ function extractStatus(error: unknown): number {
       status?: unknown;
       response?: { status?: unknown };
     };
-    if (typeof errObj.status === "number") return errObj.status;
-    if (typeof errObj.response?.status === "number") {
+    if (
+      typeof errObj.status === "number" &&
+      errObj.status >= 100 &&
+      errObj.status < 600
+    ) {
+      return errObj.status;
+    }
+    if (
+      typeof errObj.response?.status === "number" &&
+      errObj.response.status >= 100 &&
+      errObj.response.status < 600
+    ) {
       return errObj.response.status;
     }
   }
@@ -232,8 +364,10 @@ export function createGitHubClientFactory(
   async function executeWithResilience<T>(
     installationId: number,
     useAppJwt: boolean,
-    operation: (client: OctokitLike) => Promise<T>
+    operation: (client: OctokitLike) => Promise<T>,
+    opts?: { retryTransient5xx?: boolean | undefined }
   ): Promise<T> {
+    const retryTransient5xx = opts?.retryTransient5xx ?? true;
     let attempt = 0;
     let refreshedUnauthorized = false;
 
@@ -293,8 +427,14 @@ export function createGitHubClientFactory(
           }
         }
 
-        // Retry transient 5xx server failures with exponential backoff.
-        if (status >= 500 && status < 600 && attempt < maxRetries) {
+        // Retry transient 5xx / network failures ONLY for idempotent operations.
+        // Non-idempotent POST mutations propagate so higher-level marker reconciliation runs first.
+        if (
+          retryTransient5xx &&
+          status >= 500 &&
+          status < 600 &&
+          attempt < maxRetries
+        ) {
           attempt += 1;
           await sleep(baseBackoffMs * Math.pow(2, attempt - 1));
           continue;
@@ -502,6 +642,358 @@ export function createGitHubClientFactory(
                 }
                 throw error;
               }
+            }
+          );
+        },
+
+        async listPullRequestReviewComments(
+          owner: string,
+          repo: string,
+          pullNumber: number
+        ): Promise<GitHubPullRequestReviewComment[]> {
+          assertRepoIdentifiers(owner, repo);
+          assertPositiveInt(pullNumber, "pullNumber");
+
+          return executeWithResilience(
+            installationId,
+            false,
+            async (client) => {
+              if (!client.rest.pulls.listReviewComments) {
+                return [];
+              }
+              const collected: GitHubPullRequestReviewComment[] = [];
+              for (let page = 1; page <= 5; page += 1) {
+                const res = await client.rest.pulls.listReviewComments({
+                  owner,
+                  repo,
+                  pull_number: pullNumber,
+                  per_page: 100,
+                  page
+                });
+                const items = Array.isArray(res.data) ? res.data : [];
+                for (const item of items) {
+                  const userObj = (item.user ?? {}) as Record<string, unknown>;
+                  collected.push({
+                    id: String(item.id),
+                    path: String(item.path ?? ""),
+                    line:
+                      typeof item.line === "number" ? item.line : null,
+                    originalLine:
+                      typeof item.original_line === "number"
+                        ? item.original_line
+                        : null,
+                    body: String(item.body ?? ""),
+                    commitId:
+                      typeof item.commit_id === "string"
+                        ? item.commit_id
+                        : null,
+                    userLogin:
+                      typeof userObj.login === "string" ? userObj.login : null
+                  });
+                }
+                if (items.length < 100) break;
+              }
+              return collected;
+            }
+          );
+        },
+
+        async createPullRequestReview(
+          owner: string,
+          repo: string,
+          pullNumber: number,
+          params: {
+            commitId: string;
+            body: string;
+            comments: GitHubPullRequestReviewCommentInput[];
+          }
+        ): Promise<GitHubCreatedReview> {
+          assertRepoIdentifiers(owner, repo);
+          assertPositiveInt(pullNumber, "pullNumber");
+
+          return executeWithResilience(
+            installationId,
+            false,
+            async (client) => {
+              if (!client.rest.pulls.createReview) {
+                throw new GitHubApiError({
+                  message: "Octokit pulls.createReview is unavailable.",
+                  status: 500,
+                  code: "API_ERROR"
+                });
+              }
+              const res = await client.rest.pulls.createReview({
+                owner,
+                repo,
+                pull_number: pullNumber,
+                commit_id: params.commitId,
+                body: params.body,
+                event: "COMMENT",
+                comments: params.comments.map((c) => ({
+                  path: c.path,
+                  line: c.line,
+                  side: c.side,
+                  body: c.body
+                }))
+              });
+              const data = res.data;
+              return {
+                id: String(data.id ?? ""),
+                commitId:
+                  typeof data.commit_id === "string" ? data.commit_id : null
+              };
+            },
+            { retryTransient5xx: false }
+          );
+        },
+
+        async createPullRequestReviewComment(
+          owner: string,
+          repo: string,
+          pullNumber: number,
+          params: {
+            commitId: string;
+            path: string;
+            line: number;
+            side: "RIGHT";
+            body: string;
+          }
+        ): Promise<GitHubPullRequestReviewComment> {
+          assertRepoIdentifiers(owner, repo);
+          assertPositiveInt(pullNumber, "pullNumber");
+
+          return executeWithResilience(
+            installationId,
+            false,
+            async (client) => {
+              if (!client.rest.pulls.createReviewComment) {
+                throw new GitHubApiError({
+                  message: "Octokit pulls.createReviewComment is unavailable.",
+                  status: 500,
+                  code: "API_ERROR"
+                });
+              }
+              const res = await client.rest.pulls.createReviewComment({
+                owner,
+                repo,
+                pull_number: pullNumber,
+                commit_id: params.commitId,
+                path: params.path,
+                line: params.line,
+                side: params.side,
+                body: params.body
+              });
+              const item = res.data;
+              const userObj = (item.user ?? {}) as Record<string, unknown>;
+              return {
+                id: String(item.id),
+                path: String(item.path ?? params.path),
+                line: typeof item.line === "number" ? item.line : params.line,
+                originalLine:
+                  typeof item.original_line === "number"
+                    ? item.original_line
+                    : null,
+                body: String(item.body ?? params.body),
+                commitId:
+                  typeof item.commit_id === "string"
+                    ? item.commit_id
+                    : params.commitId,
+                userLogin:
+                  typeof userObj.login === "string" ? userObj.login : null
+              };
+            },
+            { retryTransient5xx: false }
+          );
+        },
+
+        async updatePullRequestReviewComment(
+          owner: string,
+          repo: string,
+          commentId: string,
+          body: string
+        ): Promise<GitHubPullRequestReviewComment> {
+          assertRepoIdentifiers(owner, repo);
+          const numericId = Number(commentId);
+          assertPositiveInt(numericId, "commentId");
+
+          return executeWithResilience(
+            installationId,
+            false,
+            async (client) => {
+              if (!client.rest.pulls.updateReviewComment) {
+                throw new GitHubApiError({
+                  message: "Octokit pulls.updateReviewComment is unavailable.",
+                  status: 500,
+                  code: "API_ERROR"
+                });
+              }
+              const res = await client.rest.pulls.updateReviewComment({
+                owner,
+                repo,
+                comment_id: numericId,
+                body
+              });
+              const item = res.data;
+              const userObj = (item.user ?? {}) as Record<string, unknown>;
+              return {
+                id: String(item.id ?? commentId),
+                path: String(item.path ?? ""),
+                line: typeof item.line === "number" ? item.line : null,
+                originalLine:
+                  typeof item.original_line === "number"
+                    ? item.original_line
+                    : null,
+                body: String(item.body ?? body),
+                commitId:
+                  typeof item.commit_id === "string" ? item.commit_id : null,
+                userLogin:
+                  typeof userObj.login === "string" ? userObj.login : null
+              };
+            },
+            { retryTransient5xx: false }
+          );
+        },
+
+        async deletePullRequestReviewComment(
+          owner: string,
+          repo: string,
+          commentId: string
+        ): Promise<void> {
+          assertRepoIdentifiers(owner, repo);
+          const numericId = Number(commentId);
+          assertPositiveInt(numericId, "commentId");
+
+          await executeWithResilience(
+            installationId,
+            false,
+            async (client) => {
+              if (!client.rest.pulls.deleteReviewComment) {
+                return;
+              }
+              await client.rest.pulls.deleteReviewComment({
+                owner,
+                repo,
+                comment_id: numericId
+              });
+            }
+          );
+        },
+
+        async listIssueComments(
+          owner: string,
+          repo: string,
+          issueNumber: number
+        ): Promise<GitHubIssueComment[]> {
+          assertRepoIdentifiers(owner, repo);
+          assertPositiveInt(issueNumber, "issueNumber");
+
+          return executeWithResilience(
+            installationId,
+            false,
+            async (client) => {
+              if (!client.rest.issues?.listComments) {
+                return [];
+              }
+              const collected: GitHubIssueComment[] = [];
+              for (let page = 1; page <= 5; page += 1) {
+                const res = await client.rest.issues.listComments({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  per_page: 100,
+                  page
+                });
+                const items = Array.isArray(res.data) ? res.data : [];
+                for (const item of items) {
+                  const userObj = (item.user ?? {}) as Record<string, unknown>;
+                  collected.push({
+                    id: String(item.id),
+                    body: String(item.body ?? ""),
+                    userLogin:
+                      typeof userObj.login === "string" ? userObj.login : null
+                  });
+                }
+                if (items.length < 100) break;
+              }
+              return collected;
+            }
+          );
+        },
+
+        async createIssueComment(
+          owner: string,
+          repo: string,
+          issueNumber: number,
+          body: string
+        ): Promise<GitHubIssueComment> {
+          assertRepoIdentifiers(owner, repo);
+          assertPositiveInt(issueNumber, "issueNumber");
+
+          return executeWithResilience(
+            installationId,
+            false,
+            async (client) => {
+              if (!client.rest.issues?.createComment) {
+                throw new GitHubApiError({
+                  message: "Octokit issues.createComment is unavailable.",
+                  status: 500,
+                  code: "API_ERROR"
+                });
+              }
+              const res = await client.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body
+              });
+              const item = res.data;
+              const userObj = (item.user ?? {}) as Record<string, unknown>;
+              return {
+                id: String(item.id),
+                body: String(item.body ?? body),
+                userLogin:
+                  typeof userObj.login === "string" ? userObj.login : null
+              };
+            },
+            { retryTransient5xx: false }
+          );
+        },
+
+        async updateIssueComment(
+          owner: string,
+          repo: string,
+          commentId: string,
+          body: string
+        ): Promise<GitHubIssueComment> {
+          assertRepoIdentifiers(owner, repo);
+          const numericId = Number(commentId);
+          assertPositiveInt(numericId, "commentId");
+
+          return executeWithResilience(
+            installationId,
+            false,
+            async (client) => {
+              if (!client.rest.issues?.updateComment) {
+                throw new GitHubApiError({
+                  message: "Octokit issues.updateComment is unavailable.",
+                  status: 500,
+                  code: "API_ERROR"
+                });
+              }
+              const res = await client.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: numericId,
+                body
+              });
+              const item = res.data;
+              const userObj = (item.user ?? {}) as Record<string, unknown>;
+              return {
+                id: String(item.id ?? commentId),
+                body: String(item.body ?? body),
+                userLogin:
+                  typeof userObj.login === "string" ? userObj.login : null
+              };
             }
           );
         }

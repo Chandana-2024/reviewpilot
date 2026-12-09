@@ -2,11 +2,21 @@ import {
   calculateCodeStrength,
   calculatePrRisk,
   reviewRepositoryDiff,
+  type Finding,
+  type PrRiskLevel,
   type RepositoryReviewDependencies,
   type RepositoryReviewResult
 } from "@review-bot/review-engine";
-import type { InstallationStatus, PersistenceUnit } from "../db/index.js";
-import type { GitHubInstallationClient } from "../github/github-client.js";
+import type {
+  InstallationStatus,
+  PersistenceUnit,
+  ReviewFindingRecord,
+  ReviewResultRecord
+} from "../db/index.js";
+import {
+  publishPullRequestReview,
+  type GitHubInstallationClient
+} from "../github/index.js";
 import {
   buildPrReviewJobId,
   InstallationLifecycleJobPayloadSchema,
@@ -19,6 +29,7 @@ import { createGroqDiffAiReviewer } from "./ai-provider.js";
 import { loadPrSnapshot } from "./pr-snapshot-loader.js";
 import {
   classifyWorkerError,
+  TransientJobError,
   type AiFileReviewer,
   type WorkerLogger,
   type WorkerReviewOptions
@@ -36,6 +47,8 @@ export interface CreateReviewWorkerProcessorOptions {
   maxAttempts?: number | undefined;
   logger?: WorkerLogger | undefined;
   reviewRunner?: typeof reviewRepositoryDiff | undefined;
+  workerId?: string | undefined;
+  maxInlineComments?: number | undefined;
 }
 
 function buildEmptyDiffReviewResult(
@@ -85,6 +98,88 @@ function mapInstallationActionToStatus(action: string): InstallationStatus {
   if (action === "deleted") return "DELETED";
   if (action === "suspend") return "SUSPENDED";
   return "ACTIVE";
+}
+
+function buildReviewResultFromPersisted(
+  payload: PrReviewJobPayload,
+  result: ReviewResultRecord,
+  findings: readonly ReviewFindingRecord[],
+  maxComments = 25
+): RepositoryReviewResult {
+  const mappedFindings: Finding[] = findings.map((f) => ({
+    id: f.findingKey,
+    repositoryId: `${payload.repositoryOwner}/${payload.repositoryName}`,
+    pullRequestId: payload.pullRequestNumber,
+    filePath: f.filePath,
+    ruleId: f.ruleId,
+    title: f.title,
+    severity: f.severity as Finding["severity"],
+    confidence: f.confidence,
+    line: f.lineNumber,
+    column: 1,
+    evidence: f.title,
+    explanation: f.description,
+    description: f.description,
+    suggestion: f.recommendation,
+    suggestedFix: f.recommendation,
+    source: (f.source === "ai" ? "ai" : "deterministic") as Finding["source"],
+    ...(f.category ? { category: f.category } : {}),
+    ...(f.analyzer ? { analyzer: f.analyzer } : {}),
+    inlineCommentLine: f.lineNumber
+  }));
+
+  const presentedFindings = mappedFindings.slice(0, maxComments);
+  const riskAssessment = calculatePrRisk(mappedFindings);
+  const codeStrength = calculateCodeStrength(mappedFindings);
+
+  return {
+    repositoryId: `${payload.repositoryOwner}/${payload.repositoryName}`,
+    pullRequestId: payload.pullRequestNumber,
+    baseSha: payload.baseSha,
+    headSha: payload.headSha,
+    reviewMode: "changed-lines",
+    diffStats: {
+      filesChanged: result.filesReviewedCount,
+      additions: 0,
+      deletions: 0
+    },
+    fileStatuses: [],
+    skippedFiles: [],
+    analyzerStatuses: [],
+    contextSummaries: [],
+    findings: presentedFindings,
+    allFindings: mappedFindings,
+    preExistingFindingsCount: 0,
+    summary: result.summary,
+    prRisk: result.riskLevel as PrRiskLevel,
+    riskAssessment: {
+      ...riskAssessment,
+      level: result.riskLevel as PrRiskLevel
+    },
+    codeStrength: {
+      ...codeStrength,
+      score: result.codeStrengthScore
+    },
+    findingStats: {
+      totalCount: result.totalFindingsCount,
+      presentedCount: Math.min(
+        result.presentedFindingsCount,
+        presentedFindings.length
+      ),
+      omittedCount: Math.max(
+        0,
+        result.totalFindingsCount - presentedFindings.length
+      ),
+      maxComments,
+      truncated: result.totalFindingsCount > presentedFindings.length,
+      filteredByConfidenceCount: 0,
+      duplicatesRemovedCount: 0
+    },
+    aiReviewStatus: result.aiReviewStatus as RepositoryReviewResult["aiReviewStatus"],
+    aiReviewMessage:
+      result.aiReviewMessage ?? `AI review status: ${result.aiReviewStatus}`,
+    limitations: []
+  };
 }
 
 /**
@@ -190,108 +285,211 @@ export function createReviewWorkerProcessor(
           return;
         }
 
-        const snapshot = await loadPrSnapshot(
-          githubClient,
-          {
-            owner: payload.repositoryOwner,
-            repo: payload.repositoryName,
-            pullNumber: payload.pullRequestNumber,
-            headSha: payload.headSha
-          },
-          {
-            maxFiles: options.reviewOptions?.maxFiles,
-            maxSnapshotBytes: options.reviewOptions?.maxSnapshotBytes
-          }
-        );
+        // Resume from already-persisted ReviewResult on publication retries without re-running analysis.
+        const existingPersisted = claim.job
+          ? await options.persistence.reviewResults.findWithFindingsByReviewJobId(
+              claim.job.id
+            )
+          : null;
 
         let reviewResult: RepositoryReviewResult;
-        if (snapshot.emptyDiff) {
-          reviewResult = buildEmptyDiffReviewResult(
-            payload,
-            Boolean(resolvedAiReviewer)
-          );
-        } else {
-          const deps: RepositoryReviewDependencies | undefined =
-            resolvedAiReviewer
-              ? { aiReviewer: resolvedAiReviewer }
-              : undefined;
+        let diffForPublication: string;
+        let reviewResultId: string;
+        let persistedFindingsCount: number;
+        let alreadyCompletedFlag = false;
 
-          reviewResult = await runRepositoryReview(
-            {
-              repositoryId: `${payload.repositoryOwner}/${payload.repositoryName}`,
-              pullRequestId: payload.pullRequestNumber,
-              baseSha: payload.baseSha,
-              headSha: payload.headSha,
-              diff: snapshot.diff,
-              files: snapshot.files,
-              config: {
-                reviewMode: options.reviewOptions?.reviewMode ?? "changed-lines",
-                minConfidence: options.reviewOptions?.minConfidence,
-                maxComments: options.reviewOptions?.maxComments,
-                tokenBudget: options.reviewOptions?.tokenBudget,
-                enableTypeCheck: options.reviewOptions?.enableTypeCheck,
-                enableAstContext: options.reviewOptions?.enableAstContext
-              }
-            },
-            deps
+        if (
+          existingPersisted &&
+          existingPersisted.result.installationId === payload.installationId &&
+          existingPersisted.result.repositoryId === payload.repositoryId &&
+          existingPersisted.result.pullRequestNumber ===
+            payload.pullRequestNumber &&
+          existingPersisted.result.headSha.trim().toLowerCase() ===
+            payload.headSha.trim().toLowerCase()
+        ) {
+          diffForPublication = await githubClient.getPullRequestDiff(
+            payload.repositoryOwner,
+            payload.repositoryName,
+            payload.pullRequestNumber
           );
+          reviewResult = buildReviewResultFromPersisted(
+            payload,
+            existingPersisted.result,
+            existingPersisted.findings,
+            Number(options.reviewOptions?.maxComments ?? 25) || 25
+          );
+          reviewResultId = existingPersisted.result.id;
+          persistedFindingsCount = existingPersisted.findings.length;
+          alreadyCompletedFlag =
+            existingPersisted.result.publicationStatus === "PUBLISHED";
+        } else {
+          const snapshot = await loadPrSnapshot(
+            githubClient,
+            {
+              owner: payload.repositoryOwner,
+              repo: payload.repositoryName,
+              pullNumber: payload.pullRequestNumber,
+              headSha: payload.headSha
+            },
+            {
+              maxFiles: options.reviewOptions?.maxFiles,
+              maxSnapshotBytes: options.reviewOptions?.maxSnapshotBytes
+            }
+          );
+
+          if (snapshot.emptyDiff) {
+            reviewResult = buildEmptyDiffReviewResult(
+              payload,
+              Boolean(resolvedAiReviewer)
+            );
+          } else {
+            const deps: RepositoryReviewDependencies | undefined =
+              resolvedAiReviewer
+                ? { aiReviewer: resolvedAiReviewer }
+                : undefined;
+
+            reviewResult = await runRepositoryReview(
+              {
+                repositoryId: `${payload.repositoryOwner}/${payload.repositoryName}`,
+                pullRequestId: payload.pullRequestNumber,
+                baseSha: payload.baseSha,
+                headSha: payload.headSha,
+                diff: snapshot.diff,
+                files: snapshot.files,
+                config: {
+                  reviewMode: options.reviewOptions?.reviewMode ?? "changed-lines",
+                  minConfidence: options.reviewOptions?.minConfidence,
+                  maxComments: options.reviewOptions?.maxComments,
+                  tokenBudget: options.reviewOptions?.tokenBudget,
+                  enableTypeCheck: options.reviewOptions?.enableTypeCheck,
+                  enableAstContext: options.reviewOptions?.enableAstContext
+                }
+              },
+              deps
+            );
+          }
+
+          // Stale SHA check #2: verify live PR head SHA again immediately after analysis.
+          const postAnalysisPr = await githubClient.getPullRequestHeadSha(
+            payload.repositoryOwner,
+            payload.repositoryName,
+            payload.pullRequestNumber
+          );
+
+          if (postAnalysisPr.state === "closed") {
+            await options.persistence.reviewJobs.markSupersededIfNotCompleted(
+              jobId,
+              "PR_CLOSED"
+            );
+            logger?.info?.(
+              { jobId, pullRequestNumber: payload.pullRequestNumber },
+              "Discarded review result because pull request closed during analysis."
+            );
+            return;
+          }
+
+          if (
+            postAnalysisPr.headSha.trim().toLowerCase() !==
+            payload.headSha.trim().toLowerCase()
+          ) {
+            await options.persistence.reviewJobs.markSupersededIfNotCompleted(
+              jobId,
+              "STALE_HEAD_SHA"
+            );
+            logger?.info?.(
+              {
+                jobId,
+                queuedHeadSha: payload.headSha,
+                latestHeadSha: postAnalysisPr.headSha
+              },
+              "Discarded stale PR review result after analysis."
+            );
+            return;
+          }
+
+          // Stale SHA check #3 + atomic DB persistence of ReviewResult and ReviewFinding.
+          // ReviewJob stays PROCESSING until GitHub comment publication finishes so retries
+          // can resume publication if GitHub returns a transient 429/5xx error.
+          const persisted =
+            await options.persistence.reviewResults.persistResultAndCompleteJob({
+              jobId,
+              installationId: payload.installationId,
+              repositoryId: payload.repositoryId,
+              pullRequestNumber: payload.pullRequestNumber,
+              headSha: payload.headSha,
+              review: reviewResult,
+              completeJob: false
+            });
+
+          if (persisted.stale || !persisted.reviewResult) {
+            logger?.info?.(
+              { jobId, reason: persisted.reason },
+              "Skipped persisting stale review result inside DB transaction."
+            );
+            return;
+          }
+
+          diffForPublication = snapshot.diff;
+          reviewResultId = persisted.reviewResult.id;
+          persistedFindingsCount = persisted.findingsCount;
+          alreadyCompletedFlag = persisted.alreadyCompleted;
         }
 
-        // Stale SHA check #2: verify live PR head SHA again immediately after analysis.
-        const postAnalysisPr = await githubClient.getPullRequestHeadSha(
-          payload.repositoryOwner,
-          payload.repositoryName,
-          payload.pullRequestNumber
-        );
+        const lockOwner = `${options.workerId ?? "worker"}-${jobId}-${context.attemptsMade}`;
+        const pubOutcome = await publishPullRequestReview({
+          persistence: options.persistence,
+          githubClient,
+          reviewResultId,
+          jobId,
+          installationId: payload.installationId,
+          repositoryId: payload.repositoryId,
+          owner: payload.repositoryOwner,
+          repo: payload.repositoryName,
+          pullNumber: payload.pullRequestNumber,
+          headSha: payload.headSha,
+          diff: diffForPublication,
+          review: reviewResult,
+          lockOwner,
+          maxInlineComments: options.maxInlineComments,
+          logger
+        });
 
-        if (postAnalysisPr.state === "closed") {
-          await options.persistence.reviewJobs.markSupersededIfNotCompleted(
-            jobId,
-            "PR_CLOSED"
+        if (pubOutcome.skippedReason === "lease_held") {
+          throw new TransientJobError(
+            `Publication lease for ReviewResult "${reviewResultId}" is held by another worker.`,
+            "PUBLICATION_LEASE_HELD"
           );
-          logger?.info?.(
-            { jobId, pullRequestNumber: payload.pullRequestNumber },
-            "Discarded review result because pull request closed during analysis."
-          );
-          return;
         }
 
         if (
-          postAnalysisPr.headSha.trim().toLowerCase() !==
-          payload.headSha.trim().toLowerCase()
+          pubOutcome.skippedReason === "stale_head_sha" ||
+          pubOutcome.skippedReason === "pr_closed"
         ) {
           await options.persistence.reviewJobs.markSupersededIfNotCompleted(
             jobId,
-            "STALE_HEAD_SHA"
+            pubOutcome.skippedReason === "pr_closed"
+              ? "PR_CLOSED"
+              : "STALE_HEAD_SHA"
           );
           logger?.info?.(
-            {
-              jobId,
-              queuedHeadSha: payload.headSha,
-              latestHeadSha: postAnalysisPr.headSha
-            },
-            "Discarded stale PR review result after analysis."
+            { jobId, reason: pubOutcome.skippedReason },
+            "Skipped marking job completed because PR became stale/closed before publication."
           );
           return;
         }
 
-        // Stale SHA check #3 + atomic DB persistence of ReviewResult, ReviewFinding, and COMPLETED status.
-        const persisted =
-          await options.persistence.reviewResults.persistResultAndCompleteJob({
+        const latestJobState = await options.persistence.reviewJobs.findByJobId(
+          jobId
+        );
+        if (
+          latestJobState &&
+          latestJobState.status !== "COMPLETED" &&
+          latestJobState.status !== "SUPERSEDED"
+        ) {
+          await options.persistence.reviewJobs.transitionStatus(
             jobId,
-            installationId: payload.installationId,
-            repositoryId: payload.repositoryId,
-            pullRequestNumber: payload.pullRequestNumber,
-            headSha: payload.headSha,
-            review: reviewResult
-          });
-
-        if (persisted.stale) {
-          logger?.info?.(
-            { jobId, reason: persisted.reason },
-            "Skipped persisting stale review result inside DB transaction."
+            "COMPLETED"
           );
-          return;
         }
 
         logger?.info?.(
@@ -300,11 +498,16 @@ export function createReviewWorkerProcessor(
             pullRequestNumber: payload.pullRequestNumber,
             riskLevel: reviewResult.prRisk,
             codeStrengthScore: Math.round(reviewResult.codeStrength.score),
-            findingsCount: persisted.findingsCount,
+            findingsCount: persistedFindingsCount,
             aiReviewStatus: reviewResult.aiReviewStatus,
-            alreadyCompleted: persisted.alreadyCompleted
+            alreadyCompleted: alreadyCompletedFlag,
+            published: pubOutcome.published,
+            inlineCreated: pubOutcome.inlineCreatedCount,
+            inlineUpdated: pubOutcome.inlineUpdatedCount,
+            inlineResolved: pubOutcome.inlineResolvedCount,
+            summaryAction: pubOutcome.summaryAction
           },
-          "Completed background PR review and persisted findings."
+          "Completed background PR review, persisted findings, and published GitHub comments."
         );
       } catch (error) {
         const classified = classifyWorkerError(error);

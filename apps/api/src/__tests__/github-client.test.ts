@@ -4,6 +4,7 @@ import {
   createGitHubAppAuth,
   createGitHubClientFactory,
   GitHubApiError,
+  type GitHubAppAuth,
   type OctokitLike
 } from "../github/index.js";
 
@@ -245,5 +246,289 @@ describe("GitHub Octokit client wrapper", () => {
     expect(ghErr.status).toBe(429);
     expect(ghErr.rateLimit?.retryAfterSeconds).toBe(120);
     expect(ghErr.message).not.toContain("ghs_secret123456");
+  });
+
+  it("creates and updates PR reviews, inline review comments, and issue summary comments", async () => {
+    const mockOctokit: OctokitLike = {
+      rest: {
+        apps: { getInstallation: vi.fn() },
+        repos: { get: vi.fn(), getContent: vi.fn() },
+        pulls: {
+          get: vi.fn(),
+          createReview: vi.fn(async () => ({
+            data: { id: 5001, commit_id: "bbbb2222" }
+          })),
+          listReviewComments: vi.fn(async () => ({
+            data: [
+              {
+                id: 6001,
+                path: "src/a.ts",
+                line: 2,
+                original_line: 2,
+                body: "Avoid eval",
+                commit_id: "bbbb2222",
+                user: { login: "reviewpilot[bot]" }
+              }
+            ]
+          })),
+          createReviewComment: vi.fn(async () => ({
+            data: {
+              id: 6002,
+              path: "src/a.ts",
+              line: 3,
+              original_line: 3,
+              body: "Single comment",
+              commit_id: "bbbb2222",
+              user: { login: "reviewpilot[bot]" }
+            }
+          })),
+          updateReviewComment: vi.fn(async () => ({
+            data: {
+              id: 6001,
+              path: "src/a.ts",
+              line: 2,
+              original_line: 2,
+              body: "Updated inline",
+              commit_id: "bbbb2222",
+              user: { login: "reviewpilot[bot]" }
+            }
+          })),
+          deleteReviewComment: vi.fn(async () => ({}))
+        },
+        issues: {
+          listComments: vi.fn(async () => ({
+            data: [{ id: 7001, body: "Summary", user: { login: "reviewpilot[bot]" } }]
+          })),
+          createComment: vi.fn(async () => ({
+            data: { id: 7002, body: "New summary", user: { login: "reviewpilot[bot]" } }
+          })),
+          updateComment: vi.fn(async () => ({
+            data: { id: 7001, body: "Updated summary", user: { login: "reviewpilot[bot]" } }
+          }))
+        }
+      }
+    };
+
+    const factory = createGitHubClientFactory(setupMockAuth(), {
+      octokitFactory: () => mockOctokit
+    });
+    const gh = factory.forInstallation(500);
+
+    const review = await gh.createPullRequestReview("org", "repo", 14, {
+      commitId: "bbbb2222",
+      body: "Review",
+      comments: [{ path: "src/a.ts", line: 2, side: "RIGHT", body: "Avoid eval" }]
+    });
+    expect(review.id).toBe("5001");
+
+    const listedInline = await gh.listPullRequestReviewComments("org", "repo", 14);
+    expect(listedInline).toHaveLength(1);
+    expect(listedInline[0]!.id).toBe("6001");
+
+    const createdSingle = await gh.createPullRequestReviewComment("org", "repo", 14, {
+      commitId: "bbbb2222",
+      path: "src/a.ts",
+      line: 3,
+      side: "RIGHT",
+      body: "Single comment"
+    });
+    expect(createdSingle.id).toBe("6002");
+
+    const updatedInline = await gh.updatePullRequestReviewComment(
+      "org",
+      "repo",
+      "6001",
+      "Updated inline"
+    );
+    expect(updatedInline.body).toBe("Updated inline");
+
+    await gh.deletePullRequestReviewComment("org", "repo", "6002");
+
+    const issueComments = await gh.listIssueComments("org", "repo", 14);
+    expect(issueComments).toHaveLength(1);
+
+    const createdSummary = await gh.createIssueComment("org", "repo", 14, "New summary");
+    expect(createdSummary.id).toBe("7002");
+
+    const updatedSummary = await gh.updateIssueComment(
+      "org",
+      "repo",
+      "7001",
+      "Updated summary"
+    );
+    expect(updatedSummary.body).toBe("Updated summary");
+  });
+
+  it("does not auto-retry non-idempotent POST review/comment creations on lost 5xx/network responses", async () => {
+    let createReviewCalls = 0;
+    let createIssueCommentCalls = 0;
+
+    const mockOctokit: OctokitLike = {
+      rest: {
+        apps: { getInstallation: vi.fn() },
+        repos: { get: vi.fn(), getContent: vi.fn() },
+        pulls: {
+          get: vi.fn(),
+          createReview: vi.fn(async () => {
+            createReviewCalls += 1;
+            throw new Error("socket hang up");
+          })
+        },
+        issues: {
+          listComments: vi.fn(async () => ({ data: [] })),
+          createComment: vi.fn(async () => {
+            createIssueCommentCalls += 1;
+            throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+          }),
+          updateComment: vi.fn()
+        }
+      }
+    };
+
+    const factory = createGitHubClientFactory(setupMockAuth(), {
+      maxRetries: 2,
+      sleep: async () => {},
+      octokitFactory: () => mockOctokit
+    });
+    const gh = factory.forInstallation(500);
+
+    await expect(
+      gh.createPullRequestReview("org", "repo", 14, {
+        commitId: "bbbb2222",
+        body: "Review",
+        comments: [{ path: "src/a.ts", line: 2, side: "RIGHT", body: "test" }]
+      })
+    ).rejects.toBeInstanceOf(GitHubApiError);
+    expect(createReviewCalls).toBe(1);
+
+    await expect(
+      gh.createIssueComment("org", "repo", 14, "Summary")
+    ).rejects.toBeInstanceOf(GitHubApiError);
+    expect(createIssueCommentCalls).toBe(1);
+  });
+
+  it("never auto-retries createPullRequestReview, createPullRequestReviewComment, or createIssueComment on ECONNRESET/ETIMEDOUT/timeout/status-0 network failures while preserving 401 refresh", async () => {
+    let createReviewCalls = 0;
+    let createReviewCommentCalls = 0;
+    let createIssueCommentCalls = 0;
+    let issueComment401Attempts = 0;
+
+    const invalidateSpy = vi.fn();
+    let tokenSeq = 0;
+    const auth = {
+      config: { appId: "1", privateKeyPem: "k", webhookSecret: "s" },
+      getAppJwt: vi.fn(async () => "jwt"),
+      getInstallationToken: vi.fn(async () => ({
+        token: `tok-${++tokenSeq}`,
+        expiresAt: new Date(Date.now() + 60_000)
+      })),
+      invalidateInstallationToken: invalidateSpy
+    } as unknown as GitHubAppAuth;
+
+    const mockOctokit: OctokitLike = {
+      rest: {
+        apps: { getInstallation: vi.fn() },
+        repos: { get: vi.fn(), getContent: vi.fn() },
+        pulls: {
+          get: vi.fn(),
+          createReview: vi.fn(async () => {
+            createReviewCalls += 1;
+            throw Object.assign(new Error("read ECONNRESET"), {
+              code: "ECONNRESET"
+            });
+          }),
+          createReviewComment: vi.fn(async () => {
+            createReviewCommentCalls += 1;
+            const err = new Error("connect ETIMEDOUT");
+            (err as Error & { code?: string; status?: number }).code =
+              "ETIMEDOUT";
+            (err as Error & { status?: number }).status = 0;
+            throw err;
+          })
+        },
+        issues: {
+          listComments: vi.fn(async () => ({ data: [] })),
+          createComment: vi.fn(async () => {
+            createIssueCommentCalls += 1;
+            issueComment401Attempts += 1;
+            // First 2 calls verify 401 token refresh works on POST; 3rd call tests connection timeout no-retry.
+            if (issueComment401Attempts === 1) {
+              throw Object.assign(new Error("Bad credentials"), {
+                status: 401
+              });
+            }
+            if (issueComment401Attempts === 2) {
+              return {
+                data: {
+                  id: 7100,
+                  body: "Summary",
+                  user: { login: "reviewpilot[bot]" }
+                }
+              };
+            }
+            const cause = Object.assign(new Error("Connect Timeout Error"), {
+              code: "UND_ERR_CONNECT_TIMEOUT"
+            });
+            throw Object.assign(new TypeError("fetch failed"), { cause });
+          }),
+          updateComment: vi.fn()
+        }
+      }
+    };
+
+    const sleepMock = vi.fn(async () => {});
+    const factory = createGitHubClientFactory(auth, {
+      maxRetries: 3,
+      sleep: sleepMock,
+      octokitFactory: () => mockOctokit
+    });
+    const gh = factory.forInstallation(500);
+
+    // ECONNRESET on createPullRequestReview: 1 call, no retry, status 500
+    await expect(
+      gh.createPullRequestReview("org", "repo", 14, {
+        commitId: "bbbb2222",
+        body: "Review",
+        comments: [{ path: "src/a.ts", line: 2, side: "RIGHT", body: "test" }]
+      })
+    ).rejects.toMatchObject({
+      name: "GitHubApiError",
+      status: 500,
+      code: "API_ERROR"
+    });
+    expect(createReviewCalls).toBe(1);
+
+    // ETIMEDOUT + status:0 on createPullRequestReviewComment: 1 call, normalized to status 500
+    await expect(
+      gh.createPullRequestReviewComment("org", "repo", 14, {
+        commitId: "bbbb2222",
+        path: "src/a.ts",
+        line: 2,
+        side: "RIGHT",
+        body: "test"
+      })
+    ).rejects.toMatchObject({
+      name: "GitHubApiError",
+      status: 500,
+      code: "API_ERROR"
+    });
+    expect(createReviewCommentCalls).toBe(1);
+
+    // 401 token refresh IS preserved for createIssueComment
+    const okComment = await gh.createIssueComment("org", "repo", 14, "Summary");
+    expect(okComment.id).toBe("7100");
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    expect(createIssueCommentCalls).toBe(2);
+
+    // UND_ERR_CONNECT_TIMEOUT on createIssueComment: no retry after refresh test (still 1 new call -> total 3)
+    await expect(
+      gh.createIssueComment("org", "repo", 14, "Summary 2")
+    ).rejects.toMatchObject({
+      name: "GitHubApiError",
+      status: 500,
+      code: "API_ERROR"
+    });
+    expect(createIssueCommentCalls).toBe(3);
+    expect(sleepMock).not.toHaveBeenCalled();
   });
 });

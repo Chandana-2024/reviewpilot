@@ -40,6 +40,8 @@ export interface PrismaClientLike {
   reviewResult?: {
     create?(args: unknown): Promise<unknown>;
     upsert(args: unknown): Promise<unknown>;
+    update?(args: unknown): Promise<unknown>;
+    updateMany?(args: unknown): Promise<{ count: number }>;
     findUnique(args: unknown): Promise<unknown>;
     findFirst(args: unknown): Promise<unknown>;
   };
@@ -47,6 +49,13 @@ export interface PrismaClientLike {
     createMany(args: unknown): Promise<{ count: number }>;
     deleteMany(args: unknown): Promise<{ count: number }>;
     findMany(args: unknown): Promise<unknown[]>;
+  };
+  pullRequestComment?: {
+    upsert(args: unknown): Promise<unknown>;
+    findUnique(args: unknown): Promise<unknown>;
+    findMany(args: unknown): Promise<unknown[]>;
+    update(args: unknown): Promise<unknown>;
+    updateMany(args: unknown): Promise<{ count: number }>;
   };
 }
 

@@ -39,6 +39,16 @@ export interface ClassifiedWorkerError {
   safeMessage: string;
 }
 
+export class TransientJobError extends Error {
+  readonly code: string;
+
+  constructor(message: string, code = "TRANSIENT_JOB_ERROR") {
+    super(message);
+    this.name = "TransientJobError";
+    this.code = code;
+  }
+}
+
 const TRANSIENT_NETWORK_CODES = new Set([
   "ECONNRESET",
   "ECONNREFUSED",
@@ -69,6 +79,14 @@ export function classifyWorkerError(error: unknown): ClassifiedWorkerError {
   if (error instanceof PermanentJobError) {
     return {
       transient: false,
+      code: error.code,
+      safeMessage
+    };
+  }
+
+  if (error instanceof TransientJobError) {
+    return {
+      transient: true,
       code: error.code,
       safeMessage
     };

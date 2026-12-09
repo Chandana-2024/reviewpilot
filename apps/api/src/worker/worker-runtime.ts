@@ -170,6 +170,7 @@ export async function startWorkerRuntime(
     githubClientFactory,
     aiReviewer: options?.aiReviewer,
     maxAttempts: resolvedQueueManager.config.attempts,
+    workerId: outboxDispatcher.workerId,
     logger,
     reviewOptions: {
       minConfidence: env.REVIEW_MIN_CONFIDENCE,

@@ -68,6 +68,34 @@ export interface GitHubPullRequestInfo {
   deletions: number;
 }
 
+export interface GitHubPullRequestReviewCommentInput {
+  path: string;
+  line: number;
+  side: "RIGHT";
+  body: string;
+}
+
+export interface GitHubPullRequestReviewComment {
+  id: string;
+  path: string;
+  line: number | null;
+  originalLine: number | null;
+  body: string;
+  commitId: string | null;
+  userLogin: string | null;
+}
+
+export interface GitHubIssueComment {
+  id: string;
+  body: string;
+  userLogin: string | null;
+}
+
+export interface GitHubCreatedReview {
+  id: string;
+  commitId: string | null;
+}
+
 export interface GitHubRateLimitInfo {
   remaining: number | null;
   limit: number | null;

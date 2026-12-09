@@ -5,5 +5,6 @@ export * from "./installation-repository.js";
 export * from "./webhook-repository.js";
 export * from "./review-job-repository.js";
 export * from "./review-result-repository.js";
+export * from "./pr-comment-repository.js";
 export * from "./outbox-repository.js";
 export * from "./repository.js";

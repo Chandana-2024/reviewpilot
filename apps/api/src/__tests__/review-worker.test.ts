@@ -11,6 +11,7 @@ import {
   type InstallationRecord,
   type OutboxEventRecord,
   type PrismaClientLike,
+  type PullRequestCommentRecord,
   type ReviewFindingRecord,
   type ReviewJobRecord,
   type ReviewResultRecord,
@@ -46,6 +47,7 @@ interface WorkerMockDbState {
   outbox: OutboxEventRecord[];
   results: Map<string, ReviewResultRecord>; // keyed by reviewJobId
   findings: ReviewFindingRecord[];
+  comments: PullRequestCommentRecord[];
   seq: number;
 }
 
@@ -57,6 +59,7 @@ function createWorkerMockPrisma(options?: { failPersist?: boolean }) {
     outbox: [],
     results: new Map(),
     findings: [],
+    comments: [],
     seq: 0
   };
 
@@ -288,6 +291,13 @@ function createWorkerMockPrisma(options?: { failPersist?: boolean }) {
           const created: ReviewResultRecord = {
             id: `res-${state.seq}`,
             ...args.create,
+            publicationStatus: args.create.publicationStatus ?? "PENDING",
+            publishedAt: args.create.publishedAt ?? null,
+            publicationAttempts: args.create.publicationAttempts ?? 0,
+            publicationErrorCode: args.create.publicationErrorCode ?? null,
+            publicationLockOwner: args.create.publicationLockOwner ?? null,
+            publicationLeaseExpiresAt:
+              args.create.publicationLeaseExpiresAt ?? null,
             createdAt: now,
             updatedAt: now
           };
@@ -295,8 +305,63 @@ function createWorkerMockPrisma(options?: { failPersist?: boolean }) {
           return created;
         },
         async findUnique(rawArgs: unknown) {
-          const args = rawArgs as { where: { reviewJobId: string } };
-          return state.results.get(args.where.reviewJobId) ?? null;
+          const args = rawArgs as {
+            where: { reviewJobId?: string; id?: string };
+          };
+          if (args.where.reviewJobId) {
+            return state.results.get(args.where.reviewJobId) ?? null;
+          }
+          if (args.where.id) {
+            return (
+              [...state.results.values()].find((r) => r.id === args.where.id) ??
+              null
+            );
+          }
+          return null;
+        },
+        async updateMany(rawArgs: unknown) {
+          const args = rawArgs as {
+            where: {
+              id: string;
+              publicationStatus?: string;
+              publicationLockOwner?: string;
+              OR?: Array<Record<string, unknown>>;
+            };
+            data: Record<string, unknown>;
+          };
+          const rec = [...state.results.values()].find(
+            (r) => r.id === args.where.id
+          );
+          if (!rec) return { count: 0 };
+          if (
+            args.where.publicationStatus &&
+            rec.publicationStatus !== args.where.publicationStatus
+          ) {
+            return { count: 0 };
+          }
+          if (
+            args.where.publicationLockOwner &&
+            rec.publicationLockOwner !== args.where.publicationLockOwner
+          ) {
+            return { count: 0 };
+          }
+          const next = { ...rec } as Record<string, unknown>;
+          for (const [k, v] of Object.entries(args.data)) {
+            if (
+              k === "publicationAttempts" &&
+              typeof v === "object" &&
+              v !== null &&
+              "increment" in v
+            ) {
+              next[k] =
+                (rec.publicationAttempts ?? 0) +
+                (v as { increment: number }).increment;
+            } else {
+              next[k] = v;
+            }
+          }
+          state.results.set(rec.reviewJobId, next as unknown as ReviewResultRecord);
+          return { count: 1 };
         },
         async findFirst(rawArgs: unknown) {
           const args = rawArgs as {
@@ -351,6 +416,110 @@ function createWorkerMockPrisma(options?: { failPersist?: boolean }) {
           return state.findings.filter(
             (f) => f.reviewResultId === args.where.reviewResultId
           );
+        }
+      },
+      pullRequestComment: {
+        async findMany(rawArgs: unknown) {
+          const args = rawArgs as {
+            where: { repositoryId: number; pullRequestNumber: number };
+          };
+          return state.comments.filter(
+            (c) =>
+              c.repositoryId === args.where.repositoryId &&
+              c.pullRequestNumber === args.where.pullRequestNumber
+          );
+        },
+        async findUnique(rawArgs: unknown) {
+          const args = rawArgs as {
+            where: {
+              repositoryId_pullRequestNumber_kind_commentKey: {
+                repositoryId: number;
+                pullRequestNumber: number;
+                kind: string;
+                commentKey: string;
+              };
+            };
+          };
+          const k = args.where.repositoryId_pullRequestNumber_kind_commentKey;
+          return (
+            state.comments.find(
+              (c) =>
+                c.repositoryId === k.repositoryId &&
+                c.pullRequestNumber === k.pullRequestNumber &&
+                c.kind === k.kind &&
+                c.commentKey === k.commentKey
+            ) ?? null
+          );
+        },
+        async upsert(rawArgs: unknown) {
+          const args = rawArgs as {
+            where: {
+              repositoryId_pullRequestNumber_kind_commentKey: {
+                repositoryId: number;
+                pullRequestNumber: number;
+                kind: string;
+                commentKey: string;
+              };
+            };
+            create: Omit<PullRequestCommentRecord, "id" | "createdAt" | "updatedAt">;
+            update: Partial<PullRequestCommentRecord>;
+          };
+          const k = args.where.repositoryId_pullRequestNumber_kind_commentKey;
+          const idx = state.comments.findIndex(
+            (c) =>
+              c.repositoryId === k.repositoryId &&
+              c.pullRequestNumber === k.pullRequestNumber &&
+              c.kind === k.kind &&
+              c.commentKey === k.commentKey
+          );
+          const now = new Date();
+          if (idx !== -1) {
+            state.comments[idx] = {
+              ...state.comments[idx]!,
+              ...args.update,
+              updatedAt: now
+            };
+            return state.comments[idx]!;
+          }
+          const created: PullRequestCommentRecord = {
+            id: `prc-${++state.seq}`,
+            ...args.create,
+            createdAt: now,
+            updatedAt: now
+          };
+          state.comments.push(created);
+          return created;
+        },
+        async update(rawArgs: unknown) {
+          const args = rawArgs as {
+            where: {
+              repositoryId_pullRequestNumber_kind_commentKey: {
+                repositoryId: number;
+                pullRequestNumber: number;
+                kind: string;
+                commentKey: string;
+              };
+            };
+            data: Partial<PullRequestCommentRecord>;
+          };
+          const k = args.where.repositoryId_pullRequestNumber_kind_commentKey;
+          const idx = state.comments.findIndex(
+            (c) =>
+              c.repositoryId === k.repositoryId &&
+              c.pullRequestNumber === k.pullRequestNumber &&
+              c.kind === k.kind &&
+              c.commentKey === k.commentKey
+          );
+          if (idx === -1) throw new Error("Comment not found");
+          state.comments[idx] = {
+            ...state.comments[idx]!,
+            ...args.data,
+            updatedAt: new Date()
+          };
+          return state.comments[idx]!;
+        },
+        async updateMany() {
+          return { count: 0 };
         }
       }
     };
@@ -471,6 +640,44 @@ function makeGitHubFactory(overrides?: {
         return SAMPLE_VULNERABLE_CODE;
       }
       return null;
+    },
+    async listPullRequestReviewComments() {
+      return [];
+    },
+    async createPullRequestReview(_owner, _repo, _pullNumber, params) {
+      return { id: "1001", commitId: params.commitId };
+    },
+    async createPullRequestReviewComment(_owner, _repo, _pullNumber, params) {
+      return {
+        id: "2001",
+        path: params.path,
+        line: params.line,
+        originalLine: params.line,
+        body: params.body,
+        commitId: params.commitId,
+        userLogin: "reviewpilot[bot]"
+      };
+    },
+    async updatePullRequestReviewComment(_owner, _repo, commentId, body) {
+      return {
+        id: commentId,
+        path: "src/handler.ts",
+        line: 2,
+        originalLine: 2,
+        body,
+        commitId: null,
+        userLogin: "reviewpilot[bot]"
+      };
+    },
+    async deletePullRequestReviewComment() {},
+    async listIssueComments() {
+      return [];
+    },
+    async createIssueComment(_owner, _repo, _issueNumber, body) {
+      return { id: "3001", body, userLogin: "reviewpilot[bot]" };
+    },
+    async updateIssueComment(_owner, _repo, commentId, body) {
+      return { id: commentId, body, userLogin: "reviewpilot[bot]" };
     }
   };
 

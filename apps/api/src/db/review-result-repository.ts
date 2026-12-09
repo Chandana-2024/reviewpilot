@@ -17,6 +17,8 @@ export interface PersistReviewResultInput {
   pullRequestNumber: number;
   headSha: string;
   review: RepositoryReviewResult;
+  /** Mark ReviewJob COMPLETED in the same transaction (default: true). */
+  completeJob?: boolean | undefined;
 }
 
 export interface PersistReviewResultOutcome {
@@ -33,6 +35,10 @@ export interface ReviewResultRepository {
     input: PersistReviewResultInput
   ): Promise<PersistReviewResultOutcome>;
   findByReviewJobId(reviewJobId: string): Promise<ReviewResultRecord | null>;
+  findWithFindingsByReviewJobId(reviewJobId: string): Promise<{
+    result: ReviewResultRecord;
+    findings: ReviewFindingRecord[];
+  } | null>;
   findFindingsByResultId(
     reviewResultId: string
   ): Promise<ReviewFindingRecord[]>;
@@ -298,14 +304,16 @@ export function createReviewResultRepository(
             });
           }
 
-          await tx.reviewJob.update({
-            where: { jobId: job.jobId },
-            data: {
-              status: "COMPLETED",
-              completedAt: new Date(),
-              errorCode: null
-            }
-          });
+          if (input.completeJob ?? true) {
+            await tx.reviewJob.update({
+              where: { jobId: job.jobId },
+              data: {
+                status: "COMPLETED",
+                completedAt: new Date(),
+                errorCode: null
+              }
+            });
+          }
 
           return {
             persisted: true,
@@ -333,6 +341,22 @@ export function createReviewResultRepository(
       return (await prisma.reviewResult.findUnique({
         where: { reviewJobId }
       })) as ReviewResultRecord | null;
+    },
+
+    async findWithFindingsByReviewJobId(reviewJobId: string): Promise<{
+      result: ReviewResultRecord;
+      findings: ReviewFindingRecord[];
+    } | null> {
+      if (!prisma.reviewResult || !prisma.reviewFinding) return null;
+      const result = (await prisma.reviewResult.findUnique({
+        where: { reviewJobId }
+      })) as ReviewResultRecord | null;
+      if (!result) return null;
+      const findings = (await prisma.reviewFinding.findMany({
+        where: { reviewResultId: result.id },
+        orderBy: { createdAt: "asc" }
+      })) as ReviewFindingRecord[];
+      return { result, findings };
     },
 
     async findFindingsByResultId(

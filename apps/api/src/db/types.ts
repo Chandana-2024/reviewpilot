@@ -19,6 +19,13 @@ export type OutboxEventStatus =
   | "PROCESSING"
   | "DISPATCHED"
   | "FAILED";
+export type PrPublicationStatus =
+  | "PENDING"
+  | "PUBLISHING"
+  | "PUBLISHED"
+  | "FAILED";
+export type PrCommentKind = "SUMMARY" | "INLINE";
+export type PrCommentStatus = "ACTIVE" | "RESOLVED" | "OUTDATED" | "FAILED";
 
 export interface InstallationRecord {
   id: string;
@@ -101,6 +108,32 @@ export interface ReviewResultRecord {
   filesReviewedCount: number;
   totalFindingsCount: number;
   presentedFindingsCount: number;
+  publicationStatus?: PrPublicationStatus | undefined;
+  publishedAt?: Date | null | undefined;
+  publicationAttempts?: number | undefined;
+  publicationErrorCode?: string | null | undefined;
+  publicationLockOwner?: string | null | undefined;
+  publicationLeaseExpiresAt?: Date | null | undefined;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface PullRequestCommentRecord {
+  id: string;
+  installationId: number;
+  repositoryId: number;
+  pullRequestNumber: number;
+  kind: PrCommentKind;
+  commentKey: string;
+  findingKey: string | null;
+  headSha: string;
+  filePath: string | null;
+  lineNumber: number | null;
+  githubCommentId: string | null;
+  githubReviewId: string | null;
+  bodyHash: string;
+  status: PrCommentStatus;
+  reviewResultId: string | null;
   createdAt: Date;
   updatedAt: Date;
 }

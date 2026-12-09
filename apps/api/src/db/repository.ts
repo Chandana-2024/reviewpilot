@@ -14,6 +14,10 @@ import {
   type OutboxRepository
 } from "./outbox-repository.js";
 import {
+  createPrCommentRepository,
+  type PrCommentRepository
+} from "./pr-comment-repository.js";
+import {
   createReviewJobRepository,
   type ReviewJobRepository
 } from "./review-job-repository.js";
@@ -48,6 +52,7 @@ export interface PersistenceUnit {
   readonly webhookDeliveries: WebhookDeliveryRepository;
   readonly reviewJobs: ReviewJobRepository;
   readonly reviewResults: ReviewResultRepository;
+  readonly prComments: PrCommentRepository;
   readonly outbox: OutboxRepository;
   recordWebhookDeliveryWithOutbox(
     event: NormalizedWebhookEvent
@@ -77,6 +82,7 @@ export function createPersistenceUnit(
   const webhookDeliveries = createWebhookDeliveryRepository(prisma);
   const reviewJobs = createReviewJobRepository(prisma);
   const reviewResults = createReviewResultRepository(prisma);
+  const prComments = createPrCommentRepository(prisma);
   const outbox = createOutboxRepository(prisma);
 
   return {
@@ -84,6 +90,7 @@ export function createPersistenceUnit(
     webhookDeliveries,
     reviewJobs,
     reviewResults,
+    prComments,
     outbox,
 
     async recordWebhookDeliveryWithOutbox(

@@ -37,6 +37,25 @@ enum OutboxEventStatus {
   FAILED
 }
 
+enum PrPublicationStatus {
+  PENDING
+  PUBLISHING
+  PUBLISHED
+  FAILED
+}
+
+enum PrCommentKind {
+  SUMMARY
+  INLINE
+}
+
+enum PrCommentStatus {
+  ACTIVE
+  RESOLVED
+  OUTDATED
+  FAILED
+}
+
 model Installation {
   id             String             @id @default(cuid())
   installationId Int                @unique
@@ -141,17 +160,25 @@ model ReviewResult {
   summary                String
   aiReviewStatus         String
   aiReviewMessage        String?
-  filesReviewedCount     Int             @default(0)
-  totalFindingsCount     Int             @default(0)
-  presentedFindingsCount Int             @default(0)
-  createdAt              DateTime        @default(now())
-  updatedAt              DateTime        @updatedAt
+  filesReviewedCount        Int                 @default(0)
+  totalFindingsCount        Int                 @default(0)
+  presentedFindingsCount    Int                 @default(0)
+  publicationStatus         PrPublicationStatus @default(PENDING)
+  publishedAt               DateTime?
+  publicationAttempts       Int                 @default(0)
+  publicationErrorCode      String?
+  publicationLockOwner      String?
+  publicationLeaseExpiresAt DateTime?
+  createdAt                 DateTime            @default(now())
+  updatedAt                 DateTime            @updatedAt
 
-  reviewJob ReviewJob       @relation(fields: [reviewJobId], references: [id], onDelete: Cascade)
+  reviewJob ReviewJob            @relation(fields: [reviewJobId], references: [id], onDelete: Cascade)
   findings  ReviewFinding[]
+  comments  PullRequestComment[]
 
   @@index([repositoryId, pullRequestNumber, createdAt])
   @@index([headSha])
+  @@index([publicationStatus, publicationLeaseExpiresAt])
 }
 
 model ReviewFinding {
@@ -176,4 +203,30 @@ model ReviewFinding {
   @@unique([reviewResultId, findingKey])
   @@index([reviewResultId, severity])
   @@index([filePath, lineNumber])
+}
+
+model PullRequestComment {
+  id                String          @id @default(cuid())
+  installationId    Int
+  repositoryId      Int
+  pullRequestNumber Int
+  kind              PrCommentKind
+  commentKey        String
+  findingKey        String?
+  headSha           String
+  filePath          String?
+  lineNumber        Int?
+  githubCommentId   String?
+  githubReviewId    String?
+  bodyHash          String
+  status            PrCommentStatus @default(ACTIVE)
+  reviewResultId    String?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  reviewResult ReviewResult? @relation(fields: [reviewResultId], references: [id], onDelete: SetNull)
+
+  @@unique([repositoryId, pullRequestNumber, kind, commentKey])
+  @@index([repositoryId, pullRequestNumber, status])
+  @@index([reviewResultId])
 }
