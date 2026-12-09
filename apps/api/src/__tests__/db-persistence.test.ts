@@ -4,6 +4,7 @@ import type { FastifyInstance } from "fastify";
 import { buildApp } from "../app.js";
 import {
   closeDatabaseConnection,
+  compareReviewJobOrder,
   createPersistenceUnit,
   createPrismaClient,
   DatabaseUnavailableError,
@@ -192,9 +193,11 @@ function createTransactionalMockPrisma(options?: {
             });
           }
           const id = nextId("job");
-          const now = new Date(1_700_000_000_000 + s.seq * 1000);
+          const seq = getTarget().seq;
+          const now = new Date(1_700_000_000_000 + seq * 1000);
           const rec: ReviewJobRecord = {
             id,
+            sequence: seq,
             jobId,
             installationId: args.data.installationId!,
             repositoryId: args.data.repositoryId!,
@@ -236,7 +239,7 @@ function createTransactionalMockPrisma(options?: {
                 j.repositoryId === args.where.repositoryId &&
                 j.pullRequestNumber === args.where.pullRequestNumber
             )
-            .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+            .sort((a, b) => compareReviewJobOrder(b, a));
           return matches[0] ?? null;
         },
         async findMany() {

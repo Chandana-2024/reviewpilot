@@ -1,6 +1,8 @@
 import type { PrismaClientLike } from "./client.js";
 import {
   assertValidJobTransition,
+  isReviewJobNewerThan,
+  LATEST_REVIEW_JOB_ORDER_BY,
   type ReviewJobRecord,
   type ReviewJobStatus
 } from "./types.js";
@@ -18,6 +20,17 @@ export interface CreateReviewJobInput {
   installationRefId?: string | null | undefined;
 }
 
+export interface ClaimReviewJobResult {
+  claimed: boolean;
+  reason:
+    | "claimed"
+    | "not_found"
+    | "already_completed"
+    | "superseded"
+    | "stale_head_sha";
+  job: ReviewJobRecord | null;
+}
+
 export interface ReviewJobRepository {
   create(input: CreateReviewJobInput): Promise<ReviewJobRecord>;
   findByJobId(jobId: string): Promise<ReviewJobRecord | null>;
@@ -32,6 +45,16 @@ export interface ReviewJobRepository {
     details?: { errorCode?: string | null; incrementAttempts?: boolean }
   ): Promise<ReviewJobRecord>;
   retryJob(jobId: string): Promise<ReviewJobRecord>;
+  markQueuedIfPending(jobId: string): Promise<boolean>;
+  claimForProcessing(params: {
+    jobId: string;
+    expectedHeadSha: string;
+  }): Promise<ClaimReviewJobResult>;
+  markSupersededIfNotCompleted(
+    jobId: string,
+    errorCode?: string
+  ): Promise<boolean>;
+  markFailedIfNotCompleted(jobId: string, errorCode: string): Promise<boolean>;
   supersedeOlderJobs(params: {
     installationId: number;
     repositoryId: number;
@@ -79,7 +102,7 @@ export function createReviewJobRepository(
           repositoryId,
           pullRequestNumber
         },
-        orderBy: { createdAt: "desc" }
+        orderBy: LATEST_REVIEW_JOB_ORDER_BY
       })) as ReviewJobRecord | null;
     },
 
@@ -125,6 +148,163 @@ export function createReviewJobRepository(
       return this.transitionStatus(jobId, "PENDING", {
         incrementAttempts: true,
         errorCode: null
+      });
+    },
+
+    async markQueuedIfPending(jobId: string): Promise<boolean> {
+      return prisma.$transaction(async (tx) => {
+        const existing = (await tx.reviewJob.findUnique({
+          where: { jobId }
+        })) as ReviewJobRecord | null;
+
+        if (!existing) {
+          return false;
+        }
+        if (existing.status !== "RECEIVED" && existing.status !== "PENDING") {
+          return false;
+        }
+
+        await tx.reviewJob.update({
+          where: { jobId },
+          data: {
+            status: "QUEUED",
+            completedAt: null,
+            errorCode: null
+          }
+        });
+        return true;
+      });
+    },
+
+    async claimForProcessing(params: {
+      jobId: string;
+      expectedHeadSha: string;
+    }): Promise<ClaimReviewJobResult> {
+      return prisma.$transaction(async (tx) => {
+        const existing = (await tx.reviewJob.findUnique({
+          where: { jobId: params.jobId }
+        })) as ReviewJobRecord | null;
+
+        if (!existing) {
+          return { claimed: false, reason: "not_found", job: null };
+        }
+        if (existing.status === "COMPLETED") {
+          return { claimed: false, reason: "already_completed", job: existing };
+        }
+        if (existing.status === "SUPERSEDED") {
+          return { claimed: false, reason: "superseded", job: existing };
+        }
+        if (
+          existing.headSha.trim().toLowerCase() !==
+          params.expectedHeadSha.trim().toLowerCase()
+        ) {
+          const updated = (await tx.reviewJob.update({
+            where: { jobId: params.jobId },
+            data: {
+              status: "SUPERSEDED",
+              completedAt: new Date(),
+              errorCode: "STALE_HEAD_SHA"
+            }
+          })) as ReviewJobRecord;
+          return { claimed: false, reason: "stale_head_sha", job: updated };
+        }
+
+        const latestForPr = (await tx.reviewJob.findFirst({
+          where: {
+            installationId: existing.installationId,
+            repositoryId: existing.repositoryId,
+            pullRequestNumber: existing.pullRequestNumber
+          },
+          orderBy: LATEST_REVIEW_JOB_ORDER_BY
+        })) as ReviewJobRecord | null;
+
+        const isNewerRevisionExists =
+          latestForPr !== null &&
+          latestForPr.jobId !== existing.jobId &&
+          latestForPr.status !== "SUPERSEDED" &&
+          latestForPr.headSha.trim().toLowerCase() !==
+            params.expectedHeadSha.trim().toLowerCase() &&
+          isReviewJobNewerThan(latestForPr, existing);
+
+        if (isNewerRevisionExists) {
+          const updated = (await tx.reviewJob.update({
+            where: { jobId: params.jobId },
+            data: {
+              status: "SUPERSEDED",
+              completedAt: new Date(),
+              errorCode: "STALE_HEAD_SHA"
+            }
+          })) as ReviewJobRecord;
+          return { claimed: false, reason: "stale_head_sha", job: updated };
+        }
+
+        const now = new Date();
+        const updated = (await tx.reviewJob.update({
+          where: { jobId: params.jobId },
+          data: {
+            status: "PROCESSING",
+            startedAt: existing.startedAt ?? now,
+            completedAt: null,
+            errorCode: null,
+            attempts: existing.attempts + 1
+          }
+        })) as ReviewJobRecord;
+
+        return { claimed: true, reason: "claimed", job: updated };
+      });
+    },
+
+    async markSupersededIfNotCompleted(
+      jobId: string,
+      errorCode = "STALE_HEAD_SHA"
+    ): Promise<boolean> {
+      return prisma.$transaction(async (tx) => {
+        const existing = (await tx.reviewJob.findUnique({
+          where: { jobId }
+        })) as ReviewJobRecord | null;
+        if (
+          !existing ||
+          existing.status === "COMPLETED" ||
+          existing.status === "SUPERSEDED"
+        ) {
+          return false;
+        }
+        await tx.reviewJob.update({
+          where: { jobId },
+          data: {
+            status: "SUPERSEDED",
+            completedAt: new Date(),
+            errorCode
+          }
+        });
+        return true;
+      });
+    },
+
+    async markFailedIfNotCompleted(
+      jobId: string,
+      errorCode: string
+    ): Promise<boolean> {
+      return prisma.$transaction(async (tx) => {
+        const existing = (await tx.reviewJob.findUnique({
+          where: { jobId }
+        })) as ReviewJobRecord | null;
+        if (
+          !existing ||
+          existing.status === "COMPLETED" ||
+          existing.status === "SUPERSEDED"
+        ) {
+          return false;
+        }
+        await tx.reviewJob.update({
+          where: { jobId },
+          data: {
+            status: "FAILED",
+            completedAt: new Date(),
+            errorCode: errorCode.slice(0, 100)
+          }
+        });
+        return true;
       });
     },
 

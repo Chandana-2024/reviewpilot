@@ -18,7 +18,12 @@ import {
   type ReviewJobRepository
 } from "./review-job-repository.js";
 import {
+  createReviewResultRepository,
+  type ReviewResultRepository
+} from "./review-result-repository.js";
+import {
   DatabaseUnavailableError,
+  isReviewJobNewerThan,
   isUniqueConstraintError,
   type InstallationStatus,
   type OutboxEventRecord,
@@ -42,6 +47,7 @@ export interface PersistenceUnit {
   readonly installations: InstallationRepository;
   readonly webhookDeliveries: WebhookDeliveryRepository;
   readonly reviewJobs: ReviewJobRepository;
+  readonly reviewResults: ReviewResultRepository;
   readonly outbox: OutboxRepository;
   recordWebhookDeliveryWithOutbox(
     event: NormalizedWebhookEvent
@@ -70,12 +76,14 @@ export function createPersistenceUnit(
   const installations = createInstallationRepository(prisma);
   const webhookDeliveries = createWebhookDeliveryRepository(prisma);
   const reviewJobs = createReviewJobRepository(prisma);
+  const reviewResults = createReviewResultRepository(prisma);
   const outbox = createOutboxRepository(prisma);
 
   return {
     installations,
     webhookDeliveries,
     reviewJobs,
+    reviewResults,
     outbox,
 
     async recordWebhookDeliveryWithOutbox(
@@ -185,7 +193,7 @@ export function createPersistenceUnit(
               const isStaleComparedToLatest =
                 latestJob !== null &&
                 latestJob.jobId !== jobId &&
-                latestJob.createdAt.getTime() > existingJob.createdAt.getTime();
+                isReviewJobNewerThan(latestJob, existingJob);
 
               if (isStaleComparedToLatest) {
                 const superseded = await txJobs.transitionStatus(

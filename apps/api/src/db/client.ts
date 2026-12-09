@@ -10,7 +10,7 @@ export interface PrismaClientLike {
   $transaction<T>(
     fn: (tx: PrismaClientLike) => Promise<T>
   ): Promise<T>;
-  $queryRawUnsafe?(query: string): Promise<unknown>;
+  $queryRawUnsafe?(query: string, ...values: unknown[]): Promise<unknown>;
   $disconnect(): Promise<void>;
   installation: {
     upsert(args: unknown): Promise<unknown>;
@@ -32,12 +32,36 @@ export interface PrismaClientLike {
   };
   outboxEvent: {
     create(args: unknown): Promise<unknown>;
+    findUnique?(args: unknown): Promise<unknown>;
     findMany(args: unknown): Promise<unknown[]>;
     update(args: unknown): Promise<unknown>;
+    updateMany?(args: unknown): Promise<{ count: number }>;
+  };
+  reviewResult?: {
+    create?(args: unknown): Promise<unknown>;
+    upsert(args: unknown): Promise<unknown>;
+    findUnique(args: unknown): Promise<unknown>;
+    findFirst(args: unknown): Promise<unknown>;
+  };
+  reviewFinding?: {
+    createMany(args: unknown): Promise<{ count: number }>;
+    deleteMany(args: unknown): Promise<{ count: number }>;
+    findMany(args: unknown): Promise<unknown[]>;
   };
 }
 
 export type PrismaClientFactory = (config: DatabaseConfig) => PrismaClientLike;
+
+export const PRISMA_REAL_CLIENT = Symbol("PRISMA_REAL_CLIENT");
+
+export function isRealPrismaClient(client: unknown): boolean {
+  return (
+    typeof client === "object" &&
+    client !== null &&
+    (client instanceof PrismaClient ||
+      (client as Record<symbol, unknown>)[PRISMA_REAL_CLIENT] === true)
+  );
+}
 
 export function createPrismaClient(
   config: DatabaseConfig,

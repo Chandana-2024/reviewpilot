@@ -14,7 +14,11 @@ export type ReviewJobStatus =
   | "COMPLETED"
   | "FAILED"
   | "SUPERSEDED";
-export type OutboxEventStatus = "PENDING" | "DISPATCHED" | "FAILED";
+export type OutboxEventStatus =
+  | "PENDING"
+  | "PROCESSING"
+  | "DISPATCHED"
+  | "FAILED";
 
 export interface InstallationRecord {
   id: string;
@@ -45,6 +49,7 @@ export interface WebhookDeliveryRecord {
 
 export interface ReviewJobRecord {
   id: string;
+  sequence?: number | undefined;
   jobId: string;
   installationId: number;
   repositoryId: number;
@@ -71,9 +76,51 @@ export interface OutboxEventRecord {
   status: OutboxEventStatus;
   attempts: number;
   createdAt: Date;
+  updatedAt?: Date;
   processedAt: Date | null;
+  lockedAt?: Date | null;
+  lockedBy?: string | null;
+  leaseExpiresAt?: Date | null;
+  nextRetryAt?: Date | null;
   lastError: string | null;
   reviewJobId: string | null;
+}
+
+export interface ReviewResultRecord {
+  id: string;
+  reviewJobId: string;
+  installationId: number;
+  repositoryId: number;
+  pullRequestNumber: number;
+  headSha: string;
+  riskLevel: string;
+  codeStrengthScore: number;
+  summary: string;
+  aiReviewStatus: string;
+  aiReviewMessage: string | null;
+  filesReviewedCount: number;
+  totalFindingsCount: number;
+  presentedFindingsCount: number;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface ReviewFindingRecord {
+  id: string;
+  reviewResultId: string;
+  findingKey: string;
+  ruleId: string;
+  severity: string;
+  confidence: number | null;
+  filePath: string;
+  lineNumber: number;
+  title: string;
+  description: string;
+  recommendation: string;
+  source: string;
+  category: string | null;
+  analyzer: string | null;
+  createdAt: Date;
 }
 
 export class DatabaseUnavailableError extends Error {
@@ -101,13 +148,13 @@ export const ALLOWED_REVIEW_JOB_TRANSITIONS: Record<
   ReviewJobStatus,
   ReadonlySet<ReviewJobStatus>
 > = {
-  RECEIVED: new Set(["PENDING", "QUEUED", "FAILED", "SUPERSEDED"]),
+  RECEIVED: new Set(["PENDING", "QUEUED", "PROCESSING", "FAILED", "SUPERSEDED"]),
   PENDING: new Set(["QUEUED", "PROCESSING", "FAILED", "SUPERSEDED"]),
   QUEUED: new Set(["PROCESSING", "FAILED", "SUPERSEDED"]),
   PROCESSING: new Set(["COMPLETED", "FAILED", "SUPERSEDED"]),
   COMPLETED: new Set([]),
-  // Retryable failures re-enter PENDING without creating a duplicate row.
-  FAILED: new Set(["PENDING", "QUEUED", "SUPERSEDED"]),
+  // Retryable failures re-enter PENDING/PROCESSING without creating a duplicate row.
+  FAILED: new Set(["PENDING", "QUEUED", "PROCESSING", "SUPERSEDED"]),
   SUPERSEDED: new Set([])
 };
 
@@ -118,6 +165,47 @@ export function assertValidJobTransition(
   if (!ALLOWED_REVIEW_JOB_TRANSITIONS[from].has(to)) {
     throw new InvalidJobStateTransitionError(from, to);
   }
+}
+
+export const LATEST_REVIEW_JOB_ORDER_BY = [
+  { createdAt: "desc" },
+  { sequence: "desc" },
+  { id: "desc" }
+] as const;
+
+/**
+ * Deterministic total ordering for ReviewJob records belonging to the same PR.
+ * Orders by createdAt millisecond timestamp, then monotonic DB sequence, then unique id.
+ * Returns < 0 if `a` is older than `b`, > 0 if `a` is newer than `b`, and 0 if identical.
+ */
+export function compareReviewJobOrder(
+  a: Pick<ReviewJobRecord, "createdAt" | "sequence" | "id">,
+  b: Pick<ReviewJobRecord, "createdAt" | "sequence" | "id">
+): number {
+  const timeDiff = a.createdAt.getTime() - b.createdAt.getTime();
+  if (timeDiff !== 0) {
+    return timeDiff;
+  }
+
+  if (
+    typeof a.sequence === "number" &&
+    typeof b.sequence === "number" &&
+    a.sequence !== b.sequence
+  ) {
+    return a.sequence - b.sequence;
+  }
+
+  if (a.id === b.id) {
+    return 0;
+  }
+  return a.id < b.id ? -1 : 1;
+}
+
+export function isReviewJobNewerThan(
+  candidate: Pick<ReviewJobRecord, "createdAt" | "sequence" | "id">,
+  current: Pick<ReviewJobRecord, "createdAt" | "sequence" | "id">
+): boolean {
+  return compareReviewJobOrder(candidate, current) > 0;
 }
 
 /**

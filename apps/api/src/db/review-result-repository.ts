@@ -1,0 +1,348 @@
+import { createHash } from "node:crypto";
+import type { Finding, RepositoryReviewResult } from "@review-bot/review-engine";
+import type { PrismaClientLike } from "./client.js";
+import {
+  DatabaseUnavailableError,
+  isReviewJobNewerThan,
+  LATEST_REVIEW_JOB_ORDER_BY,
+  type ReviewFindingRecord,
+  type ReviewJobRecord,
+  type ReviewResultRecord
+} from "./types.js";
+
+export interface PersistReviewResultInput {
+  jobId: string;
+  installationId: number;
+  repositoryId: number;
+  pullRequestNumber: number;
+  headSha: string;
+  review: RepositoryReviewResult;
+}
+
+export interface PersistReviewResultOutcome {
+  persisted: boolean;
+  stale: boolean;
+  alreadyCompleted: boolean;
+  reason?: string | undefined;
+  reviewResult: ReviewResultRecord | null;
+  findingsCount: number;
+}
+
+export interface ReviewResultRepository {
+  persistResultAndCompleteJob(
+    input: PersistReviewResultInput
+  ): Promise<PersistReviewResultOutcome>;
+  findByReviewJobId(reviewJobId: string): Promise<ReviewResultRecord | null>;
+  findFindingsByResultId(
+    reviewResultId: string
+  ): Promise<ReviewFindingRecord[]>;
+}
+
+/**
+ * Build a deterministic, collision-safe finding key scoped to a review result.
+ */
+export function buildReviewFindingKey(
+  finding: Finding,
+  occurrenceIndex = 0
+): string {
+  const filePath = finding.filePath ?? "unknown";
+  const lineNumber = finding.inlineCommentLine ?? finding.line;
+  const raw = [
+    finding.ruleId,
+    finding.source,
+    finding.analyzer ?? "",
+    filePath,
+    String(lineNumber),
+    String(finding.column),
+    finding.title
+  ].join("|");
+  const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
+  return occurrenceIndex > 0 ? `${digest}-${occurrenceIndex}` : digest;
+}
+
+function mapFindingsToRows(
+  reviewResultId: string,
+  findings: readonly Finding[]
+): Array<Omit<ReviewFindingRecord, "id" | "createdAt">> {
+  const seenKeys = new Map<string, number>();
+
+  return findings.map((finding) => {
+    const baseKey = buildReviewFindingKey(finding, 0);
+    const prevCount = seenKeys.get(baseKey) ?? 0;
+    seenKeys.set(baseKey, prevCount + 1);
+    const findingKey =
+      prevCount === 0 ? baseKey : buildReviewFindingKey(finding, prevCount);
+
+    return {
+      reviewResultId,
+      findingKey,
+      ruleId: finding.ruleId,
+      severity: finding.severity,
+      confidence:
+        typeof finding.confidence === "number" &&
+        Number.isFinite(finding.confidence)
+          ? finding.confidence
+          : null,
+      filePath: finding.filePath ?? "unknown",
+      lineNumber: finding.inlineCommentLine ?? finding.line,
+      title: finding.title,
+      description: finding.description ?? finding.explanation,
+      recommendation: finding.suggestedFix ?? finding.suggestion,
+      source: finding.source,
+      category: finding.category ?? null,
+      analyzer: finding.analyzer ?? null
+    };
+  });
+}
+
+export function createReviewResultRepository(
+  prisma: PrismaClientLike
+): ReviewResultRepository {
+  return {
+    async persistResultAndCompleteJob(
+      input: PersistReviewResultInput
+    ): Promise<PersistReviewResultOutcome> {
+      try {
+        return await prisma.$transaction(async (tx) => {
+          if (!tx.reviewResult || !tx.reviewFinding) {
+            throw new Error(
+              "PrismaClientLike is missing reviewResult/reviewFinding delegates."
+            );
+          }
+
+          const job = (await tx.reviewJob.findUnique({
+            where: { jobId: input.jobId }
+          })) as ReviewJobRecord | null;
+
+          if (!job) {
+            return {
+              persisted: false,
+              stale: true,
+              alreadyCompleted: false,
+              reason: "job_not_found",
+              reviewResult: null,
+              findingsCount: 0
+            };
+          }
+
+          if (job.status === "SUPERSEDED") {
+            return {
+              persisted: false,
+              stale: true,
+              alreadyCompleted: false,
+              reason: "job_superseded",
+              reviewResult: null,
+              findingsCount: 0
+            };
+          }
+
+          const normalizedInputSha = input.headSha.trim().toLowerCase();
+          if (job.headSha.trim().toLowerCase() !== normalizedInputSha) {
+            await tx.reviewJob.update({
+              where: { jobId: job.jobId },
+              data: {
+                status: "SUPERSEDED",
+                completedAt: new Date(),
+                errorCode: "STALE_HEAD_SHA"
+              }
+            });
+            return {
+              persisted: false,
+              stale: true,
+              alreadyCompleted: false,
+              reason: "head_sha_mismatch",
+              reviewResult: null,
+              findingsCount: 0
+            };
+          }
+
+          // Check whether a newer non-superseded job exists for this PR with a different head SHA.
+          const latestJob = (await tx.reviewJob.findFirst({
+            where: {
+              installationId: input.installationId,
+              repositoryId: input.repositoryId,
+              pullRequestNumber: input.pullRequestNumber
+            },
+            orderBy: LATEST_REVIEW_JOB_ORDER_BY
+          })) as ReviewJobRecord | null;
+
+          if (
+            latestJob &&
+            latestJob.jobId !== job.jobId &&
+            latestJob.status !== "SUPERSEDED" &&
+            latestJob.headSha.trim().toLowerCase() !== normalizedInputSha &&
+            isReviewJobNewerThan(latestJob, job)
+          ) {
+            await tx.reviewJob.update({
+              where: { jobId: job.jobId },
+              data: {
+                status: "SUPERSEDED",
+                completedAt: new Date(),
+                errorCode: "STALE_HEAD_SHA"
+              }
+            });
+            return {
+              persisted: false,
+              stale: true,
+              alreadyCompleted: false,
+              reason: "newer_job_exists",
+              reviewResult: null,
+              findingsCount: 0
+            };
+          }
+
+          // Also ensure no newer ReviewResult already exists for this PR with a different head SHA.
+          const latestPrResult = (await tx.reviewResult.findFirst({
+            where: {
+              repositoryId: input.repositoryId,
+              pullRequestNumber: input.pullRequestNumber
+            },
+            orderBy: { createdAt: "desc" }
+          })) as ReviewResultRecord | null;
+
+          if (
+            latestPrResult &&
+            latestPrResult.reviewJobId !== job.id &&
+            latestPrResult.headSha.trim().toLowerCase() !== normalizedInputSha &&
+            latestPrResult.createdAt.getTime() > job.createdAt.getTime()
+          ) {
+            await tx.reviewJob.update({
+              where: { jobId: job.jobId },
+              data: {
+                status: "SUPERSEDED",
+                completedAt: new Date(),
+                errorCode: "STALE_HEAD_SHA"
+              }
+            });
+            return {
+              persisted: false,
+              stale: true,
+              alreadyCompleted: false,
+              reason: "newer_result_exists",
+              reviewResult: null,
+              findingsCount: 0
+            };
+          }
+
+          const existingForJob = (await tx.reviewResult.findUnique({
+            where: { reviewJobId: job.id }
+          })) as ReviewResultRecord | null;
+
+          if (job.status === "COMPLETED" && existingForJob) {
+            const existingFindings = (await tx.reviewFinding.findMany({
+              where: { reviewResultId: existingForJob.id }
+            })) as ReviewFindingRecord[];
+            return {
+              persisted: false,
+              stale: false,
+              alreadyCompleted: true,
+              reason: "already_completed",
+              reviewResult: existingForJob,
+              findingsCount: existingFindings.length
+            };
+          }
+
+          const filesReviewedCount = input.review.fileStatuses.filter(
+            (fs) => fs.status === "reviewed"
+          ).length;
+          const findingsToPersist =
+            input.review.allFindings ?? input.review.findings;
+          const totalFindingsCount =
+            input.review.findingStats?.totalCount ?? findingsToPersist.length;
+          const presentedFindingsCount =
+            input.review.findingStats?.presentedCount ??
+            input.review.findings.length;
+          const codeStrengthScore = Math.round(input.review.codeStrength.score);
+
+          const savedResult = (await tx.reviewResult.upsert({
+            where: { reviewJobId: job.id },
+            create: {
+              reviewJobId: job.id,
+              installationId: input.installationId,
+              repositoryId: input.repositoryId,
+              pullRequestNumber: input.pullRequestNumber,
+              headSha: input.headSha,
+              riskLevel: input.review.prRisk,
+              codeStrengthScore,
+              summary: input.review.summary,
+              aiReviewStatus: input.review.aiReviewStatus,
+              aiReviewMessage: input.review.aiReviewMessage ?? null,
+              filesReviewedCount,
+              totalFindingsCount,
+              presentedFindingsCount
+            },
+            update: {
+              headSha: input.headSha,
+              riskLevel: input.review.prRisk,
+              codeStrengthScore,
+              summary: input.review.summary,
+              aiReviewStatus: input.review.aiReviewStatus,
+              aiReviewMessage: input.review.aiReviewMessage ?? null,
+              filesReviewedCount,
+              totalFindingsCount,
+              presentedFindingsCount
+            }
+          })) as ReviewResultRecord;
+
+          await tx.reviewFinding.deleteMany({
+            where: { reviewResultId: savedResult.id }
+          });
+
+          const findingRows = mapFindingsToRows(
+            savedResult.id,
+            findingsToPersist
+          );
+          if (findingRows.length > 0) {
+            await tx.reviewFinding.createMany({
+              data: findingRows
+            });
+          }
+
+          await tx.reviewJob.update({
+            where: { jobId: job.jobId },
+            data: {
+              status: "COMPLETED",
+              completedAt: new Date(),
+              errorCode: null
+            }
+          });
+
+          return {
+            persisted: true,
+            stale: false,
+            alreadyCompleted: false,
+            reviewResult: savedResult,
+            findingsCount: findingRows.length
+          };
+        });
+      } catch (error) {
+        if (error instanceof DatabaseUnavailableError) {
+          throw error;
+        }
+        const raw = error instanceof Error ? error.message : String(error);
+        throw new DatabaseUnavailableError(
+          `Failed to persist review result for job "${input.jobId}": ${raw}`
+        );
+      }
+    },
+
+    async findByReviewJobId(
+      reviewJobId: string
+    ): Promise<ReviewResultRecord | null> {
+      if (!prisma.reviewResult) return null;
+      return (await prisma.reviewResult.findUnique({
+        where: { reviewJobId }
+      })) as ReviewResultRecord | null;
+    },
+
+    async findFindingsByResultId(
+      reviewResultId: string
+    ): Promise<ReviewFindingRecord[]> {
+      if (!prisma.reviewFinding) return [];
+      return (await prisma.reviewFinding.findMany({
+        where: { reviewResultId },
+        orderBy: { createdAt: "asc" }
+      })) as ReviewFindingRecord[];
+    }
+  };
+}

@@ -1,0 +1,1177 @@
+import { EventEmitter } from "node:events";
+import { describe, expect, it, vi } from "vitest";
+import {
+  calculateCodeStrength,
+  calculatePrRisk
+} from "@review-bot/review-engine";
+import {
+  compareReviewJobOrder,
+  createPersistenceUnit,
+  DatabaseUnavailableError,
+  type InstallationRecord,
+  type OutboxEventRecord,
+  type PrismaClientLike,
+  type ReviewFindingRecord,
+  type ReviewJobRecord,
+  type ReviewResultRecord,
+  type WebhookDeliveryRecord
+} from "../db/index.js";
+import {
+  GitHubApiError,
+  type GitHubInstallationClient
+} from "../github/index.js";
+import {
+  buildPrReviewJobId,
+  createReviewQueueManager,
+  loadQueueConfigFromEnv,
+  PermanentJobError,
+  type BullJobLike,
+  type BullQueueLike,
+  type BullWorkerLike,
+  type PrReviewJobPayload,
+  type RedisLike,
+  type ReviewPilotJobPayload
+} from "../queue/index.js";
+import {
+  createGroqDiffAiReviewer,
+  createReviewWorkerProcessor,
+  startWorkerRuntime,
+  type GitHubClientFactoryLike
+} from "../worker/index.js";
+
+interface WorkerMockDbState {
+  installations: Map<number, InstallationRecord>;
+  deliveries: Map<string, WebhookDeliveryRecord>;
+  jobs: Map<string, ReviewJobRecord>;
+  outbox: OutboxEventRecord[];
+  results: Map<string, ReviewResultRecord>; // keyed by reviewJobId
+  findings: ReviewFindingRecord[];
+  seq: number;
+}
+
+function createWorkerMockPrisma(options?: { failPersist?: boolean }) {
+  const state: WorkerMockDbState = {
+    installations: new Map(),
+    deliveries: new Map(),
+    jobs: new Map(),
+    outbox: [],
+    results: new Map(),
+    findings: [],
+    seq: 0
+  };
+
+  function makeClient(): PrismaClientLike {
+    const client: PrismaClientLike = {
+      async $transaction<T>(
+        fn: (tx: PrismaClientLike) => Promise<T>
+      ): Promise<T> {
+        return fn(client);
+      },
+      async $queryRawUnsafe() {
+        return [{ "?column?": 1 }];
+      },
+      async $disconnect() {},
+      installation: {
+        async upsert(rawArgs: unknown) {
+          const args = rawArgs as {
+            where: { installationId: number };
+            create: Omit<InstallationRecord, "id" | "createdAt" | "updatedAt">;
+            update: Partial<InstallationRecord>;
+          };
+          const existing = state.installations.get(args.where.installationId);
+          const now = new Date();
+          if (existing) {
+            const updated = { ...existing, ...args.update, updatedAt: now };
+            state.installations.set(args.where.installationId, updated);
+            return updated;
+          }
+          const created: InstallationRecord = {
+            id: `inst-${++state.seq}`,
+            ...args.create,
+            createdAt: now,
+            updatedAt: now
+          };
+          state.installations.set(args.where.installationId, created);
+          return created;
+        },
+        async findUnique(rawArgs: unknown) {
+          const args = rawArgs as { where: { installationId: number } };
+          return state.installations.get(args.where.installationId) ?? null;
+        },
+        async update(rawArgs: unknown) {
+          const args = rawArgs as {
+            where: { installationId: number };
+            data: Partial<InstallationRecord>;
+          };
+          const existing = state.installations.get(args.where.installationId);
+          if (!existing) throw new Error("Installation not found");
+          const updated = {
+            ...existing,
+            ...args.data,
+            updatedAt: new Date()
+          };
+          state.installations.set(args.where.installationId, updated);
+          return updated;
+        }
+      },
+      webhookDelivery: {
+        async create(rawArgs: unknown) {
+          const args = rawArgs as { data: Partial<WebhookDeliveryRecord> };
+          const rec: WebhookDeliveryRecord = {
+            id: `deliv-${++state.seq}`,
+            deliveryId: args.data.deliveryId!,
+            event: args.data.event!,
+            action: args.data.action!,
+            installationId: args.data.installationId!,
+            repositoryId: args.data.repositoryId ?? null,
+            pullRequestNumber: args.data.pullRequestNumber ?? null,
+            headSha: args.data.headSha ?? null,
+            status: args.data.status ?? "RECEIVED",
+            receivedAt: new Date(),
+            processedAt: null,
+            errorCode: null,
+            installationRefId: args.data.installationRefId ?? null
+          };
+          state.deliveries.set(rec.deliveryId, rec);
+          return rec;
+        },
+        async findUnique(rawArgs: unknown) {
+          const args = rawArgs as { where: { deliveryId: string } };
+          return state.deliveries.get(args.where.deliveryId) ?? null;
+        },
+        async update(rawArgs: unknown) {
+          const args = rawArgs as {
+            where: { deliveryId: string };
+            data: Partial<WebhookDeliveryRecord>;
+          };
+          const existing = state.deliveries.get(args.where.deliveryId)!;
+          const updated = { ...existing, ...args.data };
+          state.deliveries.set(args.where.deliveryId, updated);
+          return updated;
+        }
+      },
+      reviewJob: {
+        async create(rawArgs: unknown) {
+          const args = rawArgs as { data: Partial<ReviewJobRecord> };
+          const seq = ++state.seq;
+          const now = new Date(1_700_000_000_000 + seq * 1000);
+          const rec: ReviewJobRecord = {
+            id: `job-${seq}`,
+            sequence: seq,
+            jobId: args.data.jobId!,
+            installationId: args.data.installationId!,
+            repositoryId: args.data.repositoryId!,
+            repositoryOwner: args.data.repositoryOwner!,
+            repositoryName: args.data.repositoryName!,
+            pullRequestNumber: args.data.pullRequestNumber!,
+            baseSha: args.data.baseSha!,
+            headSha: args.data.headSha!,
+            status: args.data.status ?? "RECEIVED",
+            attempts: args.data.attempts ?? 0,
+            createdAt: now,
+            updatedAt: now,
+            startedAt: null,
+            completedAt: null,
+            errorCode: null,
+            installationRefId: args.data.installationRefId ?? null
+          };
+          state.jobs.set(rec.jobId, rec);
+          return rec;
+        },
+        async findUnique(rawArgs: unknown) {
+          const args = rawArgs as { where: { jobId: string } };
+          return state.jobs.get(args.where.jobId) ?? null;
+        },
+        async findFirst(rawArgs: unknown) {
+          const args = rawArgs as {
+            where: {
+              installationId: number;
+              repositoryId: number;
+              pullRequestNumber: number;
+            };
+          };
+          return (
+            [...state.jobs.values()]
+              .filter(
+                (j) =>
+                  j.installationId === args.where.installationId &&
+                  j.repositoryId === args.where.repositoryId &&
+                  j.pullRequestNumber === args.where.pullRequestNumber
+              )
+              .sort((a, b) => compareReviewJobOrder(b, a))[0] ?? null
+          );
+        },
+        async findMany() {
+          return [...state.jobs.values()];
+        },
+        async update(rawArgs: unknown) {
+          const args = rawArgs as {
+            where: { jobId: string };
+            data: Partial<ReviewJobRecord>;
+          };
+          const existing = state.jobs.get(args.where.jobId);
+          if (!existing) throw new Error("ReviewJob not found");
+          const updated = {
+            ...existing,
+            ...args.data,
+            updatedAt: new Date()
+          };
+          state.jobs.set(args.where.jobId, updated);
+          return updated;
+        },
+        async updateMany() {
+          return { count: 0 };
+        }
+      },
+      outboxEvent: {
+        async create(rawArgs: unknown) {
+          const args = rawArgs as { data: Partial<OutboxEventRecord> };
+          const rec: OutboxEventRecord = {
+            id: `outbox-${++state.seq}`,
+            eventType: args.data.eventType!,
+            aggregateId: args.data.aggregateId!,
+            payload: args.data.payload,
+            status: "PENDING",
+            attempts: 0,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+            processedAt: null,
+            lockedAt: null,
+            lockedBy: null,
+            leaseExpiresAt: null,
+            nextRetryAt: null,
+            lastError: null,
+            reviewJobId: args.data.reviewJobId ?? null
+          };
+          state.outbox.push(rec);
+          return rec;
+        },
+        async findMany() {
+          return state.outbox.filter((o) => o.status === "PENDING");
+        },
+        async update(rawArgs: unknown) {
+          const args = rawArgs as {
+            where: { id: string };
+            data: Partial<OutboxEventRecord>;
+          };
+          const idx = state.outbox.findIndex((o) => o.id === args.where.id);
+          state.outbox[idx] = { ...state.outbox[idx]!, ...args.data };
+          return state.outbox[idx]!;
+        },
+        async updateMany() {
+          return { count: 0 };
+        }
+      },
+      reviewResult: {
+        async upsert(rawArgs: unknown) {
+          if (options?.failPersist) {
+            throw new Error(
+              "Connection lost postgresql://user:secret@127.0.0.1:5432/reviewpilot"
+            );
+          }
+          const args = rawArgs as {
+            where: { reviewJobId: string };
+            create: Omit<ReviewResultRecord, "id" | "createdAt" | "updatedAt">;
+            update: Partial<ReviewResultRecord>;
+          };
+          const existing = state.results.get(args.where.reviewJobId);
+          const now = new Date(1_700_000_000_000 + ++state.seq * 1000);
+          if (existing) {
+            const updated: ReviewResultRecord = {
+              ...existing,
+              ...args.update,
+              updatedAt: now
+            };
+            state.results.set(args.where.reviewJobId, updated);
+            return updated;
+          }
+          const created: ReviewResultRecord = {
+            id: `res-${state.seq}`,
+            ...args.create,
+            createdAt: now,
+            updatedAt: now
+          };
+          state.results.set(args.where.reviewJobId, created);
+          return created;
+        },
+        async findUnique(rawArgs: unknown) {
+          const args = rawArgs as { where: { reviewJobId: string } };
+          return state.results.get(args.where.reviewJobId) ?? null;
+        },
+        async findFirst(rawArgs: unknown) {
+          const args = rawArgs as {
+            where: { repositoryId: number; pullRequestNumber: number };
+          };
+          return (
+            [...state.results.values()]
+              .filter(
+                (r) =>
+                  r.repositoryId === args.where.repositoryId &&
+                  r.pullRequestNumber === args.where.pullRequestNumber
+              )
+              .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0] ??
+            null
+          );
+        }
+      },
+      reviewFinding: {
+        async deleteMany(rawArgs: unknown) {
+          const args = rawArgs as { where: { reviewResultId: string } };
+          const before = state.findings.length;
+          state.findings = state.findings.filter(
+            (f) => f.reviewResultId !== args.where.reviewResultId
+          );
+          return { count: before - state.findings.length };
+        },
+        async createMany(rawArgs: unknown) {
+          const args = rawArgs as {
+            data: Array<Omit<ReviewFindingRecord, "id" | "createdAt">>;
+          };
+          for (const row of args.data) {
+            const duplicate = state.findings.some(
+              (f) =>
+                f.reviewResultId === row.reviewResultId &&
+                f.findingKey === row.findingKey
+            );
+            if (duplicate) {
+              throw Object.assign(new Error("Unique constraint violation"), {
+                code: "P2002"
+              });
+            }
+            state.findings.push({
+              id: `find-${++state.seq}`,
+              ...row,
+              createdAt: new Date()
+            });
+          }
+          return { count: args.data.length };
+        },
+        async findMany(rawArgs: unknown) {
+          const args = rawArgs as { where: { reviewResultId: string } };
+          return state.findings.filter(
+            (f) => f.reviewResultId === args.where.reviewResultId
+          );
+        }
+      }
+    };
+    return client;
+  }
+
+  return { state, prisma: makeClient() };
+}
+
+const SAMPLE_VULNERABLE_CODE = `export function executeDynamic(userInput: string) {
+  return eval(userInput);
+}
+`;
+
+const SAMPLE_DIFF = `diff --git a/src/handler.ts b/src/handler.ts
+index 1111111..2222222 100644
+--- a/src/handler.ts
++++ b/src/handler.ts
+@@ -1,2 +1,3 @@
+ export function executeDynamic(userInput: string) {
++  return eval(userInput);
+ }
+`;
+
+function makePayload(headSha: string): PrReviewJobPayload {
+  return {
+    jobType: "pull_request_review",
+    deliveryId: `deliv-${headSha.slice(0, 6)}`,
+    event: "pull_request",
+    action: "opened",
+    installationId: 700,
+    repositoryId: 800,
+    repositoryOwner: "Chandana-2024",
+    repositoryName: "reviewpilot",
+    pullRequestNumber: 42,
+    baseSha: "1111111111111111111111111111111111111111",
+    headSha,
+    receivedAt: new Date().toISOString()
+  };
+}
+
+function makeGitHubFactory(overrides?: {
+  initialHeadSha?: string;
+  postAnalysisHeadSha?: string;
+  prState?: "open" | "closed";
+  diff?: string;
+  files?: Record<string, string | null>;
+  getPullRequestError?: unknown;
+  getDiffError?: unknown;
+}): GitHubClientFactoryLike {
+  let prCalls = 0;
+  const client: GitHubInstallationClient = {
+    installationId: 700,
+    async getInstallation() {
+      return {
+        id: 700,
+        accountLogin: "Chandana-2024",
+        accountType: "User",
+        permissions: { pull_requests: "read" }
+      };
+    },
+    async getRepository(owner, repo) {
+      return {
+        id: 800,
+        owner,
+        name: repo,
+        fullName: `${owner}/${repo}`,
+        defaultBranch: "main",
+        isPrivate: false
+      };
+    },
+    async getPullRequest(_owner, _repo, pullNumber) {
+      if (overrides?.getPullRequestError) {
+        throw overrides.getPullRequestError;
+      }
+      prCalls += 1;
+      const sha =
+        prCalls === 1
+          ? (overrides?.initialHeadSha ??
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+          : (overrides?.postAnalysisHeadSha ??
+            overrides?.initialHeadSha ??
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+      return {
+        id: 900,
+        number: pullNumber,
+        title: "Test PR",
+        state: overrides?.prState ?? "open",
+        draft: false,
+        baseSha: "1111111111111111111111111111111111111111",
+        headSha: sha,
+        baseRef: "main",
+        headRef: "feat/worker",
+        changedFiles: 1,
+        additions: 1,
+        deletions: 0
+      };
+    },
+    async getPullRequestHeadSha(owner, repo, pullNumber) {
+      const pr = await this.getPullRequest(owner, repo, pullNumber);
+      return {
+        headSha: pr.headSha,
+        baseSha: pr.baseSha,
+        state: pr.state
+      };
+    },
+    async getPullRequestDiff() {
+      if (overrides?.getDiffError) {
+        throw overrides.getDiffError;
+      }
+      return overrides?.diff ?? SAMPLE_DIFF;
+    },
+    async getFileContentAtSha(_owner, _repo, filePath) {
+      if (overrides?.files && filePath in overrides.files) {
+        return overrides.files[filePath] ?? null;
+      }
+      if (filePath === "src/handler.ts") {
+        return SAMPLE_VULNERABLE_CODE;
+      }
+      return null;
+    }
+  };
+
+  return {
+    forInstallation() {
+      return client;
+    }
+  };
+}
+
+describe("Background PR Review Worker & Result Persistence (mocked)", () => {
+  it("rejects invalid worker payloads with PermanentJobError", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const processor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: makeGitHubFactory(),
+      aiReviewer: null
+    });
+
+    await expect(
+      processor.processPullRequestReview({ invalid: true } as never, {
+        jobId: "bad",
+        attemptsMade: 0
+      })
+    ).rejects.toThrow(PermanentJobError);
+  });
+
+  it("executes Phase 2 reviewRepositoryDiff, persists ReviewResult + ReviewFinding, and marks job COMPLETED", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const payload = makePayload(sha);
+    const jobId = buildPrReviewJobId(payload);
+
+    await persistence.reviewJobs.create({
+      jobId,
+      installationId: payload.installationId,
+      repositoryId: payload.repositoryId,
+      repositoryOwner: payload.repositoryOwner,
+      repositoryName: payload.repositoryName,
+      pullRequestNumber: payload.pullRequestNumber,
+      baseSha: payload.baseSha,
+      headSha: payload.headSha,
+      status: "QUEUED"
+    });
+
+    const processor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: makeGitHubFactory({ initialHeadSha: sha }),
+      aiReviewer: null,
+      reviewOptions: { enableTypeCheck: false, enableAstContext: false }
+    });
+
+    await processor.processPullRequestReview(payload, {
+      jobId,
+      attemptsMade: 0
+    });
+
+    const savedJob = db.state.jobs.get(jobId)!;
+    expect(savedJob.status).toBe("COMPLETED");
+    expect(savedJob.completedAt).toBeInstanceOf(Date);
+
+    const savedResult = db.state.results.get(savedJob.id)!;
+    expect(savedResult).toBeDefined();
+    expect(savedResult.headSha).toBe(sha);
+    expect(savedResult.aiReviewStatus).toBe("skipped");
+    expect(savedResult.totalFindingsCount).toBeGreaterThan(0);
+    expect(savedResult.codeStrengthScore).toBeLessThan(100);
+
+    const savedFindings = db.state.findings.filter(
+      (f) => f.reviewResultId === savedResult.id
+    );
+    expect(savedFindings.length).toBeGreaterThan(0);
+    expect(
+      savedFindings.some(
+        (f) =>
+          f.filePath === "src/handler.ts" &&
+          f.lineNumber === 2 &&
+          /eval/i.test(f.title + f.ruleId + f.description)
+      )
+    ).toBe(true);
+
+    // Re-running the same completed job is idempotent and creates zero duplicate findings
+    await processor.processPullRequestReview(payload, {
+      jobId,
+      attemptsMade: 0
+    });
+    expect(db.state.findings.length).toBe(savedFindings.length);
+  });
+
+  it("handles temporary AI provider unavailability gracefully and still persists deterministic findings", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const payload = makePayload(sha);
+    const jobId = buildPrReviewJobId(payload);
+
+    await persistence.reviewJobs.create({
+      jobId,
+      installationId: payload.installationId,
+      repositoryId: payload.repositoryId,
+      repositoryOwner: payload.repositoryOwner,
+      repositoryName: payload.repositoryName,
+      pullRequestNumber: payload.pullRequestNumber,
+      baseSha: payload.baseSha,
+      headSha: payload.headSha,
+      status: "QUEUED"
+    });
+
+    const processor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: makeGitHubFactory({ initialHeadSha: sha }),
+      aiReviewer: async () => ({
+        status: "unavailable",
+        findings: [],
+        message: "Groq API rate limit exceeded"
+      }),
+      reviewOptions: { enableTypeCheck: false, enableAstContext: false }
+    });
+
+    await processor.processPullRequestReview(payload, {
+      jobId,
+      attemptsMade: 0
+    });
+
+    const savedJob = db.state.jobs.get(jobId)!;
+    const savedResult = db.state.results.get(savedJob.id)!;
+    expect(savedJob.status).toBe("COMPLETED");
+    expect(savedResult.aiReviewStatus).toBe("unavailable");
+    expect(savedResult.totalFindingsCount).toBeGreaterThan(0);
+  });
+
+  it("skips stale SHA before analysis and never overwrites newer PR revision results", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const oldSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const newSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    const oldPayload = makePayload(oldSha);
+    const oldJobId = buildPrReviewJobId(oldPayload);
+
+    await persistence.reviewJobs.create({
+      jobId: oldJobId,
+      installationId: oldPayload.installationId,
+      repositoryId: oldPayload.repositoryId,
+      repositoryOwner: oldPayload.repositoryOwner,
+      repositoryName: oldPayload.repositoryName,
+      pullRequestNumber: oldPayload.pullRequestNumber,
+      baseSha: oldPayload.baseSha,
+      headSha: oldSha,
+      status: "QUEUED"
+    });
+
+    // Case 1: Live PR on GitHub already moved to newSha before analysis
+    const processor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: makeGitHubFactory({ initialHeadSha: newSha }),
+      aiReviewer: null
+    });
+
+    await processor.processPullRequestReview(oldPayload, {
+      jobId: oldJobId,
+      attemptsMade: 0
+    });
+
+    expect(db.state.jobs.get(oldJobId)?.status).toBe("SUPERSEDED");
+    expect(db.state.results.size).toBe(0);
+  });
+
+  it("discards stale SHA detected after analysis and prevents older job from overwriting newer DB result", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const oldSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const newSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    const oldPayload = makePayload(oldSha);
+    const newPayload = makePayload(newSha);
+    const oldJobId = buildPrReviewJobId(oldPayload);
+    const newJobId = buildPrReviewJobId(newPayload);
+
+    await persistence.reviewJobs.create({
+      jobId: oldJobId,
+      installationId: 700,
+      repositoryId: 800,
+      repositoryOwner: "Chandana-2024",
+      repositoryName: "reviewpilot",
+      pullRequestNumber: 42,
+      baseSha: oldPayload.baseSha,
+      headSha: oldSha,
+      status: "QUEUED"
+    });
+
+    // Case 2: Head SHA changes mid-analysis -> discarded before DB write
+    const midRaceProcessor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: makeGitHubFactory({
+        initialHeadSha: oldSha,
+        postAnalysisHeadSha: newSha
+      }),
+      aiReviewer: null,
+      reviewOptions: { enableTypeCheck: false, enableAstContext: false }
+    });
+
+    await midRaceProcessor.processPullRequestReview(oldPayload, {
+      jobId: oldJobId,
+      attemptsMade: 0
+    });
+    expect(db.state.jobs.get(oldJobId)?.status).toBe("SUPERSEDED");
+    expect(db.state.results.size).toBe(0);
+
+    // Case 3: Older job reaches DB transaction after a newer job already completed -> DB blocks overwrite
+    const oldJob2 = await persistence.reviewJobs.create({
+      jobId: `${oldJobId}-race`,
+      installationId: 700,
+      repositoryId: 800,
+      repositoryOwner: "Chandana-2024",
+      repositoryName: "reviewpilot",
+      pullRequestNumber: 42,
+      baseSha: oldPayload.baseSha,
+      headSha: oldSha,
+      status: "PROCESSING"
+    });
+    const newJob = await persistence.reviewJobs.create({
+      jobId: newJobId,
+      installationId: 700,
+      repositoryId: 800,
+      repositoryOwner: "Chandana-2024",
+      repositoryName: "reviewpilot",
+      pullRequestNumber: 42,
+      baseSha: newPayload.baseSha,
+      headSha: newSha,
+      status: "PROCESSING"
+    });
+
+    // Newer job finishes first
+    const newerProcessor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: makeGitHubFactory({ initialHeadSha: newSha }),
+      aiReviewer: null,
+      reviewOptions: { enableTypeCheck: false, enableAstContext: false }
+    });
+    await newerProcessor.processPullRequestReview(newPayload, {
+      jobId: newJobId,
+      attemptsMade: 0
+    });
+    expect(db.state.jobs.get(newJobId)?.status).toBe("COMPLETED");
+    const newerResultId = db.state.results.get(newJob.id)!.id;
+
+    // Older job tries to persist directly -> blocked atomically inside transaction
+    const riskAssessment = calculatePrRisk([]);
+    const codeStrength = calculateCodeStrength([]);
+    const dummyReview = {
+      repositoryId: "Chandana-2024/reviewpilot",
+      pullRequestId: 42,
+      baseSha: oldPayload.baseSha,
+      headSha: oldSha,
+      reviewMode: "changed-lines" as const,
+      diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+      fileStatuses: [],
+      skippedFiles: [],
+      analyzerStatuses: [],
+      contextSummaries: [],
+      findings: [],
+      allFindings: [],
+      preExistingFindingsCount: 0,
+      summary: "stale",
+      prRisk: riskAssessment.level,
+      riskAssessment,
+      codeStrength,
+      findingStats: {
+        totalCount: 0,
+        presentedCount: 0,
+        omittedCount: 0,
+        maxComments: 25,
+        truncated: false,
+        filteredByConfidenceCount: 0,
+        duplicatesRemovedCount: 0
+      },
+      aiReviewStatus: "skipped" as const,
+      aiReviewMessage: "skipped",
+      limitations: []
+    };
+
+    const outcome = await persistence.reviewResults.persistResultAndCompleteJob({
+      jobId: oldJob2.jobId,
+      installationId: 700,
+      repositoryId: 800,
+      pullRequestNumber: 42,
+      headSha: oldSha,
+      review: dummyReview
+    });
+
+    expect(outcome.stale).toBe(true);
+    expect(outcome.persisted).toBe(false);
+    expect(db.state.jobs.get(oldJob2.jobId)?.status).toBe("SUPERSEDED");
+    expect(db.state.results.get(newJob.id)?.id).toBe(newerResultId);
+    expect(db.state.results.has(oldJob2.id)).toBe(false);
+  });
+
+  it("orders jobs deterministically on equal JS millisecond timestamps during claim and persistence", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const sameMs = new Date("2026-12-09T12:00:00.000Z");
+    const oldSha = "1111111111111111111111111111111111111111";
+    const newSha = "2222222222222222222222222222222222222222";
+
+    const oldPayload = makePayload(oldSha);
+    const newPayload = makePayload(newSha);
+    const oldJobId = buildPrReviewJobId(oldPayload);
+    const newJobId = buildPrReviewJobId(newPayload);
+
+    // Insert both jobs with the exact same millisecond timestamp (and give oldJob a lexicographically higher id to verify sequence tie-breaker).
+    const oldCreated = await persistence.reviewJobs.create({
+      jobId: oldJobId,
+      installationId: 700,
+      repositoryId: 800,
+      repositoryOwner: "Chandana-2024",
+      repositoryName: "reviewpilot",
+      pullRequestNumber: 42,
+      baseSha: oldPayload.baseSha,
+      headSha: oldSha,
+      status: "QUEUED"
+    });
+    const newCreated = await persistence.reviewJobs.create({
+      jobId: newJobId,
+      installationId: 700,
+      repositoryId: 800,
+      repositoryOwner: "Chandana-2024",
+      repositoryName: "reviewpilot",
+      pullRequestNumber: 42,
+      baseSha: newPayload.baseSha,
+      headSha: newSha,
+      status: "QUEUED"
+    });
+    db.state.jobs.set(oldJobId, {
+      ...oldCreated,
+      id: "zzz-old-id",
+      createdAt: sameMs,
+      sequence: 1
+    });
+    db.state.jobs.set(newJobId, {
+      ...newCreated,
+      id: "aaa-new-id",
+      createdAt: sameMs,
+      sequence: 2
+    });
+
+    // 1. Claiming older job sees newer job (sequence 2 > sequence 1) at equal ms and marks older job SUPERSEDED
+    const oldClaim = await persistence.reviewJobs.claimForProcessing({
+      jobId: oldJobId,
+      expectedHeadSha: oldSha
+    });
+    expect(oldClaim.claimed).toBe(false);
+    expect(oldClaim.reason).toBe("stale_head_sha");
+    expect(db.state.jobs.get(oldJobId)?.status).toBe("SUPERSEDED");
+
+    // 2. Newer job is NOT falsely marked SUPERSEDED despite identical createdAt and smaller lexical id
+    const newClaim = await persistence.reviewJobs.claimForProcessing({
+      jobId: newJobId,
+      expectedHeadSha: newSha
+    });
+    expect(newClaim.claimed).toBe(true);
+    expect(db.state.jobs.get(newJobId)?.status).toBe("PROCESSING");
+
+    // 3. Even if an older in-flight job attempts to persist directly after newer job exists at same ms, DB blocks overwrite
+    db.state.jobs.set(oldJobId, {
+      ...db.state.jobs.get(oldJobId)!,
+      status: "PROCESSING"
+    });
+    const riskAssessment = calculatePrRisk([]);
+    const codeStrength = calculateCodeStrength([]);
+    const oldPersist = await persistence.reviewResults.persistResultAndCompleteJob({
+      jobId: oldJobId,
+      installationId: 700,
+      repositoryId: 800,
+      pullRequestNumber: 42,
+      headSha: oldSha,
+      review: {
+        repositoryId: "Chandana-2024/reviewpilot",
+        pullRequestId: 42,
+        baseSha: oldPayload.baseSha,
+        headSha: oldSha,
+        reviewMode: "changed-lines",
+        diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+        fileStatuses: [],
+        skippedFiles: [],
+        analyzerStatuses: [],
+        contextSummaries: [],
+        findings: [],
+        allFindings: [],
+        preExistingFindingsCount: 0,
+        summary: "old",
+        prRisk: riskAssessment.level,
+        riskAssessment,
+        codeStrength,
+        findingStats: {
+          totalCount: 0,
+          presentedCount: 0,
+          omittedCount: 0,
+          maxComments: 25,
+          truncated: false,
+          filteredByConfidenceCount: 0,
+          duplicatesRemovedCount: 0
+        },
+        aiReviewStatus: "skipped",
+        aiReviewMessage: "skipped",
+        limitations: []
+      }
+    });
+    expect(oldPersist.stale).toBe(true);
+    expect(oldPersist.persisted).toBe(false);
+    expect(db.state.jobs.get(oldJobId)?.status).toBe("SUPERSEDED");
+
+    // 4. Newer job persists cleanly and completes
+    const newProcessor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: makeGitHubFactory({ initialHeadSha: newSha }),
+      aiReviewer: null,
+      reviewOptions: { enableTypeCheck: false, enableAstContext: false }
+    });
+    await newProcessor.processPullRequestReview(newPayload, {
+      jobId: newJobId,
+      attemptsMade: 0
+    });
+    expect(db.state.jobs.get(newJobId)?.status).toBe("COMPLETED");
+    expect(db.state.results.get("aaa-new-id")?.headSha).toBe(newSha);
+    expect(db.state.results.size).toBe(1);
+
+    // 5. Older job cannot overwrite the already-completed newer result at the same ms either
+    db.state.jobs.set(oldJobId, {
+      ...db.state.jobs.get(oldJobId)!,
+      status: "PROCESSING"
+    });
+    const oldAfterNewOutcome =
+      await persistence.reviewResults.persistResultAndCompleteJob({
+        jobId: oldJobId,
+        installationId: 700,
+        repositoryId: 800,
+        pullRequestNumber: 42,
+        headSha: oldSha,
+        review: {
+          repositoryId: "Chandana-2024/reviewpilot",
+          pullRequestId: 42,
+          baseSha: oldPayload.baseSha,
+          headSha: oldSha,
+          reviewMode: "changed-lines",
+          diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+          fileStatuses: [],
+          skippedFiles: [],
+          analyzerStatuses: [],
+          contextSummaries: [],
+          findings: [],
+          allFindings: [],
+          preExistingFindingsCount: 0,
+          summary: "old-after-new",
+          prRisk: riskAssessment.level,
+          riskAssessment,
+          codeStrength,
+          findingStats: {
+            totalCount: 0,
+            presentedCount: 0,
+            omittedCount: 0,
+            maxComments: 25,
+            truncated: false,
+            filteredByConfidenceCount: 0,
+            duplicatesRemovedCount: 0
+          },
+          aiReviewStatus: "skipped",
+          aiReviewMessage: "skipped",
+          limitations: []
+        }
+      });
+    expect(oldAfterNewOutcome.stale).toBe(true);
+    expect(db.state.results.get("aaa-new-id")?.headSha).toBe(newSha);
+    expect(db.state.results.has("zzz-old-id")).toBe(false);
+  });
+
+  it("distinguishes permanent GitHub 404 failures from transient rate-limit and DB failures", async () => {
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const payload = makePayload(sha);
+    const jobId = buildPrReviewJobId(payload);
+
+    // 1. Permanent GitHub 404 -> PermanentJobError + DB FAILED immediately
+    {
+      const db = createWorkerMockPrisma();
+      const persistence = createPersistenceUnit(db.prisma);
+      await persistence.reviewJobs.create({
+        jobId,
+        installationId: 700,
+        repositoryId: 800,
+        repositoryOwner: "Chandana-2024",
+        repositoryName: "reviewpilot",
+        pullRequestNumber: 42,
+        baseSha: payload.baseSha,
+        headSha: sha,
+        status: "QUEUED"
+      });
+
+      const processor = createReviewWorkerProcessor({
+        persistence,
+        githubClientFactory: makeGitHubFactory({
+          getPullRequestError: new GitHubApiError({
+            message: "Not Found",
+            status: 404,
+            code: "NOT_FOUND"
+          })
+        }),
+        aiReviewer: null
+      });
+
+      await expect(
+        processor.processPullRequestReview(payload, { jobId, attemptsMade: 0 })
+      ).rejects.toThrow(PermanentJobError);
+      expect(db.state.jobs.get(jobId)?.status).toBe("FAILED");
+      expect(db.state.jobs.get(jobId)?.errorCode).toBe("GITHUB_NOT_FOUND");
+    }
+
+    // 2. Transient GitHub rate limit -> NOT PermanentJobError, does not mark COMPLETED
+    {
+      const db = createWorkerMockPrisma();
+      const persistence = createPersistenceUnit(db.prisma);
+      await persistence.reviewJobs.create({
+        jobId,
+        installationId: 700,
+        repositoryId: 800,
+        repositoryOwner: "Chandana-2024",
+        repositoryName: "reviewpilot",
+        pullRequestNumber: 42,
+        baseSha: payload.baseSha,
+        headSha: sha,
+        status: "QUEUED"
+      });
+
+      const processor = createReviewWorkerProcessor({
+        persistence,
+        githubClientFactory: makeGitHubFactory({
+          getPullRequestError: new GitHubApiError({
+            message: "Rate limited",
+            status: 429,
+            code: "RATE_LIMITED"
+          })
+        }),
+        aiReviewer: null,
+        maxAttempts: 3
+      });
+
+      const promise = processor.processPullRequestReview(payload, {
+        jobId,
+        attemptsMade: 0
+      });
+      await expect(promise).rejects.toThrow(/Rate limited/);
+      await expect(promise).rejects.not.toBeInstanceOf(PermanentJobError);
+      expect(db.state.jobs.get(jobId)?.status).toBe("PROCESSING");
+    }
+
+    // 3. Database persistence failure -> throws transient error and never marks COMPLETED
+    {
+      const db = createWorkerMockPrisma({ failPersist: true });
+      const persistence = createPersistenceUnit(db.prisma);
+      await persistence.reviewJobs.create({
+        jobId,
+        installationId: 700,
+        repositoryId: 800,
+        repositoryOwner: "Chandana-2024",
+        repositoryName: "reviewpilot",
+        pullRequestNumber: 42,
+        baseSha: payload.baseSha,
+        headSha: sha,
+        status: "QUEUED"
+      });
+
+      const processor = createReviewWorkerProcessor({
+        persistence,
+        githubClientFactory: makeGitHubFactory({ initialHeadSha: sha }),
+        aiReviewer: null,
+        maxAttempts: 3,
+        reviewOptions: { enableTypeCheck: false, enableAstContext: false }
+      });
+
+      await expect(
+        processor.processPullRequestReview(payload, { jobId, attemptsMade: 0 })
+      ).rejects.toThrow(/Failed to persist review result/);
+      expect(db.state.jobs.get(jobId)?.status).not.toBe("COMPLETED");
+    }
+  });
+
+  it("supports graceful shutdown on SIGTERM/SIGINT across dispatcher, BullMQ workers, Redis, and Prisma", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const disconnectSpy = vi.spyOn(db.prisma, "$disconnect");
+    const closedWorkers: string[] = [];
+    const redisClients: RedisLike[] = [];
+
+    const cfg = loadQueueConfigFromEnv({ REDIS_URL: "redis://127.0.0.1:6379" })!;
+    const queueManager = createReviewQueueManager(cfg, {
+      redisClientFactory: () => {
+        const client: RedisLike = {
+          status: "ready",
+          async connect() {},
+          async ping() {
+            return "PONG";
+          },
+          async quit() {
+            client.status = "end";
+            return "OK";
+          },
+          disconnect() {
+            client.status = "end";
+          },
+          on() {
+            return client;
+          }
+        };
+        redisClients.push(client);
+        return client;
+      },
+      queueFactory: <T = ReviewPilotJobPayload>(queueName: string) =>
+        ({
+          name: queueName,
+          async getJob() {
+            return null;
+          },
+          async add(name, data, opts) {
+            return {
+              id: opts?.jobId ?? name,
+              name,
+              data: data as unknown as T,
+              attemptsMade: 0
+            } as BullJobLike<T>;
+          },
+          async close() {}
+        }) as BullQueueLike<T>,
+      workerFactory: (queueName) =>
+        ({
+          async close() {
+            closedWorkers.push(queueName);
+          },
+          on() {
+            return this;
+          }
+        }) as BullWorkerLike
+    });
+
+    const fakeProcess = new EventEmitter() as unknown as Pick<
+      NodeJS.Process,
+      "on" | "off"
+    >;
+
+    const handle = await startWorkerRuntime({
+      env: {
+        REDIS_URL: "redis://127.0.0.1:6379",
+        OUTBOX_POLL_INTERVAL_MS: "5000",
+        WORKER_CONCURRENCY: "2"
+      },
+      persistence,
+      queueManager,
+      githubClientFactory: makeGitHubFactory(),
+      aiReviewer: null,
+      processRef: fakeProcess,
+      registerSignalHandlers: true,
+      logger: { info() {}, warn() {}, error() {} }
+    });
+
+    // Trigger SIGTERM and allow shutdown to complete
+    (fakeProcess as unknown as EventEmitter).emit("SIGTERM");
+    await handle.shutdown("SIGTERM");
+    await queueManager.close();
+    await persistence.close();
+
+    expect(closedWorkers).toContain(cfg.reviewQueueName);
+    expect(closedWorkers).toContain(cfg.lifecycleQueueName);
+    expect(redisClients.every((c) => c.status === "end")).toBe(true);
+    expect(disconnectSpy).toHaveBeenCalled();
+  });
+
+  // Ensure DatabaseUnavailableError redacts DB passwords cleanly
+  it("never exposes database credentials in DatabaseUnavailableError", () => {
+    const err = new DatabaseUnavailableError(
+      "connect failed postgresql://admin:superSecretDb99@db.host:5432/reviewpilot"
+    );
+    expect(err.message).not.toContain("superSecretDb99");
+  });
+
+  it("returns undefined for createGroqDiffAiReviewer when GROQ_API_KEY is missing", () => {
+    expect(createGroqDiffAiReviewer({ apiKey: "" })).toBeUndefined();
+    expect(createGroqDiffAiReviewer({ apiKey: "   " })).toBeUndefined();
+  });
+});
+
+// Optional live PostgreSQL + Redis end-to-end verification (skipped unless both live URLs are provided).
+const liveDbUrl = process.env.DATABASE_LIVE_TEST_URL?.trim();
+const liveRedisUrl = process.env.REDIS_LIVE_TEST_URL?.trim();
+describe.skipIf(!liveDbUrl || !liveRedisUrl)(
+  "Live PostgreSQL + Redis worker pipeline integration",
+  () => {
+    it("verifies database and Redis connectivity for worker runtime", async () => {
+      const cfg = loadQueueConfigFromEnv({ REDIS_URL: liveRedisUrl! })!;
+      const qm = createReviewQueueManager(cfg);
+      await qm.verifyReady();
+      await qm.close();
+    });
+  }
+);

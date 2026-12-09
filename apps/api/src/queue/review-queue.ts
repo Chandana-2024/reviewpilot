@@ -31,7 +31,14 @@ export interface BullJobLike<T = ReviewPilotJobPayload> {
   data: T;
   attemptsMade?: number | undefined;
   failedReason?: string | undefined;
-  retry?: () => Promise<void>;
+  getState?: () => Promise<string>;
+  retry?: (
+    state?: "completed" | "failed",
+    opts?: {
+      resetAttemptsMade?: boolean;
+      resetAttemptsStarted?: boolean;
+    }
+  ) => Promise<void>;
 }
 
 export interface BullQueueLike<T = ReviewPilotJobPayload> {
@@ -81,6 +88,10 @@ export interface ReviewQueueManager {
   readonly config: QueueConfig;
   readonly defaultJobOptions: JobsOptions;
   verifyReady(): Promise<void>;
+  enqueueJobPayload(
+    jobId: string,
+    payload: ReviewPilotJobPayload
+  ): Promise<EnqueueResult>;
   enqueueWebhookEvent(event: NormalizedWebhookEvent): Promise<EnqueueResult>;
   getFailedReviewJobs(limit?: number): Promise<
     Array<{
@@ -173,6 +184,97 @@ export function createReviewQueueManager(
   const activeWorkers: Array<{ close: () => Promise<void> }> = [];
   let closed = false;
 
+  async function enqueueJobPayload(
+    jobId: string,
+    payload: ReviewPilotJobPayload
+  ): Promise<EnqueueResult> {
+    if (closed) {
+      throw new QueueUnavailableError(
+        "Queue manager is closed.",
+        "QUEUE_UNAVAILABLE"
+      );
+    }
+
+    try {
+      if (payload.jobType === "pull_request_review") {
+        const existing = await reviewQueue.getJob(jobId);
+        if (existing) {
+          const state = existing.getState ? await existing.getState() : undefined;
+          if (state === "failed" && existing.retry) {
+            await existing.retry("failed", {
+              resetAttemptsMade: true,
+              resetAttemptsStarted: true
+            });
+            return {
+              enqueued: true,
+              duplicateJob: false,
+              queueName: reviewQueue.name,
+              jobId,
+              jobType: payload.jobType
+            };
+          }
+          return {
+            enqueued: false,
+            duplicateJob: true,
+            queueName: reviewQueue.name,
+            jobId,
+            jobType: payload.jobType
+          };
+        }
+
+        const added = await reviewQueue.add("pull-request-review", payload, {
+          ...defaultJobOptions,
+          jobId
+        });
+
+        return {
+          enqueued: true,
+          duplicateJob: false,
+          queueName: reviewQueue.name,
+          jobId: added.id ?? jobId,
+          jobType: payload.jobType
+        };
+      }
+
+      const existing = await lifecycleQueue.getJob(jobId);
+      if (existing) {
+        return {
+          enqueued: false,
+          duplicateJob: true,
+          queueName: lifecycleQueue.name,
+          jobId,
+          jobType: payload.jobType
+        };
+      }
+
+      const added = await lifecycleQueue.add(
+        "installation-lifecycle",
+        payload,
+        {
+          ...defaultJobOptions,
+          jobId
+        }
+      );
+
+      return {
+        enqueued: true,
+        duplicateJob: false,
+        queueName: lifecycleQueue.name,
+        jobId: added.id ?? jobId,
+        jobType: payload.jobType
+      };
+    } catch (error) {
+      if (error instanceof QueueUnavailableError) {
+        throw error;
+      }
+      const raw = error instanceof Error ? error.message : String(error);
+      throw new QueueUnavailableError(
+        `Failed to enqueue job "${jobId}": ${redactRedisUrl(raw)}`,
+        "QUEUE_UNAVAILABLE"
+      );
+    }
+  }
+
   return {
     config,
     defaultJobOptions,
@@ -187,82 +289,13 @@ export function createReviewQueueManager(
       await verifyRedisConnection(connection);
     },
 
+    enqueueJobPayload,
+
     async enqueueWebhookEvent(
       event: NormalizedWebhookEvent
     ): Promise<EnqueueResult> {
-      if (closed) {
-        throw new QueueUnavailableError(
-          "Queue manager is closed.",
-          "QUEUE_UNAVAILABLE"
-        );
-      }
-
       const { jobId, payload } = normalizeWebhookToJobPayload(event);
-
-      try {
-        if (payload.jobType === "pull_request_review") {
-          const existing = await reviewQueue.getJob(jobId);
-          if (existing) {
-            return {
-              enqueued: false,
-              duplicateJob: true,
-              queueName: reviewQueue.name,
-              jobId,
-              jobType: payload.jobType
-            };
-          }
-
-          const added = await reviewQueue.add("pull-request-review", payload, {
-            ...defaultJobOptions,
-            jobId
-          });
-
-          return {
-            enqueued: true,
-            duplicateJob: false,
-            queueName: reviewQueue.name,
-            jobId: added.id ?? jobId,
-            jobType: payload.jobType
-          };
-        }
-
-        const existing = await lifecycleQueue.getJob(jobId);
-        if (existing) {
-          return {
-            enqueued: false,
-            duplicateJob: true,
-            queueName: lifecycleQueue.name,
-            jobId,
-            jobType: payload.jobType
-          };
-        }
-
-        const added = await lifecycleQueue.add(
-          "installation-lifecycle",
-          payload,
-          {
-            ...defaultJobOptions,
-            jobId
-          }
-        );
-
-        return {
-          enqueued: true,
-          duplicateJob: false,
-          queueName: lifecycleQueue.name,
-          jobId: added.id ?? jobId,
-          jobType: payload.jobType
-        };
-      } catch (error) {
-        if (error instanceof QueueUnavailableError) {
-          throw error;
-        }
-        const raw = error instanceof Error ? error.message : String(error);
-        throw new QueueUnavailableError(
-          `Failed to enqueue job "${jobId}": ${redactRedisUrl(raw)}`,
-          "QUEUE_UNAVAILABLE"
-        );
-      }
+      return enqueueJobPayload(jobId, payload);
     },
 
     async getFailedReviewJobs(limit = 50) {
