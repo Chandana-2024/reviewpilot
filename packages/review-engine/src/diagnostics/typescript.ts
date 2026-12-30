@@ -70,7 +70,7 @@ export interface TypeScriptDiagnosticsConfig {
   enabled?: boolean | undefined;
   /** Maximum diagnostics emitted (default: 50). */
   maxDiagnostics?: number | undefined;
-  /** Soft wall-clock budget in ms (default: 5000). */
+  /** Soft wall-clock budget in ms (default: 15000). */
   timeoutMs?: number | undefined;
   /** Maximum files loaded into the program (default: 200). */
   maxFiles?: number | undefined;
@@ -330,18 +330,20 @@ export function runTypeScriptDiagnostics(params: {
     const seenIds = new Set<string>();
     let timedOut = false;
     let errorCount = 0;
+    let checkedSourceCount = 0;
 
     for (const vPath of sourceFilePaths) {
       if (targetVirtualSet && !targetVirtualSet.has(vPath)) {
         continue;
       }
-      if (Date.now() - startMs > timeoutMs) {
+      if (checkedSourceCount > 0 && Date.now() - startMs > timeoutMs) {
         timedOut = true;
         limitations.push(
           `TypeScript diagnostics stopped after exceeding timeout (${timeoutMs}ms).`
         );
         break;
       }
+      checkedSourceCount += 1;
 
       const sf = program.getSourceFile(vPath);
       if (!sf) continue;
@@ -433,6 +435,13 @@ export function runTypeScriptDiagnostics(params: {
       if (findings.length >= maxDiagnostics) {
         break;
       }
+    }
+
+    if (!timedOut && Date.now() - startMs > timeoutMs) {
+      timedOut = true;
+      limitations.push(
+        `TypeScript diagnostics exceeded the soft time budget (${timeoutMs}ms) while checking a source file.`
+      );
     }
 
     return {

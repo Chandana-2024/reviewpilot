@@ -228,7 +228,8 @@ export async function runOsvScannerAnalyzer(
         analyzer: "osv-scanner",
         status: "unavailable",
         findings: [],
-        reason: `OSV-Scanner executable "${executable}" was not found.`,
+        reason:
+          "Docker is required to run the allow-listed OSV-Scanner analyzer; the Docker runtime or configured command is unavailable.",
         durationMs: Date.now() - startMs
       };
     }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Bug,
@@ -104,6 +104,57 @@ type DiffReview = {
   limitations: string[];
 };
 
+type DashboardUser = {
+  id: string;
+  login: string;
+  installationCount: number;
+  installUrl: string | null;
+};
+
+type DashboardInstallation = {
+  id: number;
+  accountLogin: string;
+  accountType: string;
+};
+
+type DashboardRepository = {
+  id: number;
+  owner: string;
+  name: string;
+  fullName: string;
+  isPrivate: boolean;
+};
+
+type DashboardPullRequest = {
+  number: number;
+  title: string;
+  headSha: string;
+  headRef: string;
+  baseRef: string;
+  draft: boolean;
+};
+
+type DashboardReview = {
+  id: string;
+  repository: string;
+  pullRequestNumber: number;
+  headSha: string;
+  riskLevel: string;
+  codeStrengthScore: number;
+  summary: string;
+  createdAt: string;
+  findings: Array<{
+    id: string;
+    filePath: string;
+    line: number;
+    ruleId: string;
+    title: string;
+    severity: string;
+    description: string;
+    recommendation: string;
+  }>;
+};
+
 const sample = `function renderUserMessage(userInput: string) {
   const panel = document.querySelector("#message");
   if (panel) {
@@ -179,6 +230,242 @@ export default function App() {
 
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [dashboardUser, setDashboardUser] = useState<DashboardUser | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [dashboardError, setDashboardError] = useState("");
+  const [dashboardMessage, setDashboardMessage] = useState("");
+  const [installations, setInstallations] = useState<DashboardInstallation[]>([]);
+  const [selectedInstallationId, setSelectedInstallationId] = useState("");
+  const [repositories, setRepositories] = useState<DashboardRepository[]>([]);
+  const [selectedRepository, setSelectedRepository] = useState("");
+  const [pullRequests, setPullRequests] = useState<DashboardPullRequest[]>([]);
+  const [reviewHistory, setReviewHistory] = useState<DashboardReview[]>([]);
+  const [dashboardLoading, setDashboardLoading] = useState(false);
+
+  async function dashboardRequest<T>(
+    url: string,
+    init?: RequestInit
+  ): Promise<T> {
+    const response = await fetch(url, {
+      credentials: "same-origin",
+      ...init
+    });
+    const data = (await response.json().catch(() => ({}))) as {
+      error?: string;
+    };
+    if (!response.ok) {
+      throw Object.assign(new Error(data.error ?? "Dashboard request failed."), {
+        status: response.status
+      });
+    }
+    return data as T;
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    void dashboardRequest<{
+      authenticated: boolean;
+      user?: DashboardUser;
+    }>("/api/auth/me")
+      .then((data) => {
+        if (!cancelled && data.authenticated && data.user) {
+          setDashboardUser(data.user);
+        }
+      })
+      .catch((requestError: unknown) => {
+        if (
+          !cancelled &&
+          !(requestError instanceof Error && "status" in requestError &&
+            requestError.status === 401)
+        ) {
+          setDashboardError(
+            requestError instanceof Error
+              ? requestError.message
+              : "Could not check GitHub login."
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setAuthLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!dashboardUser) return;
+    let cancelled = false;
+    setDashboardLoading(true);
+    setDashboardError("");
+    void Promise.all([
+      dashboardRequest<{ installations: DashboardInstallation[] }>(
+        "/api/dashboard/installations"
+      ),
+      dashboardRequest<{ reviews: DashboardReview[] }>(
+        "/api/dashboard/reviews?limit=25"
+      )
+    ])
+      .then(([installationData, reviewData]) => {
+        if (cancelled) return;
+        setInstallations(installationData.installations);
+        setReviewHistory(reviewData.reviews);
+        setSelectedInstallationId((current) =>
+          current || String(installationData.installations[0]?.id ?? "")
+        );
+      })
+      .catch((requestError: unknown) => {
+        if (!cancelled) {
+          setDashboardError(
+            requestError instanceof Error
+              ? requestError.message
+              : "Could not load GitHub dashboard."
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDashboardLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dashboardUser]);
+
+  useEffect(() => {
+    if (!selectedInstallationId) {
+      setRepositories([]);
+      setSelectedRepository("");
+      return;
+    }
+    let cancelled = false;
+    const installationPath = encodeURIComponent(selectedInstallationId);
+    void dashboardRequest<{ repositories: DashboardRepository[] }>(
+      `/api/dashboard/installations/${installationPath}/repositories`
+    )
+      .then((data) => {
+        if (cancelled) return;
+        setRepositories(data.repositories);
+        setSelectedRepository((current) =>
+          data.repositories.some((repo) => repo.fullName === current)
+            ? current
+            : (data.repositories[0]?.fullName ?? "")
+        );
+      })
+      .catch((requestError: unknown) => {
+        if (!cancelled) {
+          setRepositories([]);
+          setSelectedRepository("");
+          setDashboardError(
+            requestError instanceof Error
+              ? requestError.message
+              : "Could not load repositories."
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedInstallationId]);
+
+  useEffect(() => {
+    if (!selectedInstallationId || !selectedRepository) {
+      setPullRequests([]);
+      return;
+    }
+    let cancelled = false;
+    const [owner, repo] = selectedRepository.split("/");
+    if (!owner || !repo) return;
+    const url =
+      `/api/dashboard/installations/${encodeURIComponent(selectedInstallationId)}` +
+      `/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls`;
+    void dashboardRequest<{ pullRequests: DashboardPullRequest[] }>(url)
+      .then((data) => {
+        if (!cancelled) setPullRequests(data.pullRequests);
+      })
+      .catch((requestError: unknown) => {
+        if (!cancelled) {
+          setPullRequests([]);
+          setDashboardError(
+            requestError instanceof Error
+              ? requestError.message
+              : "Could not load pull requests."
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedInstallationId, selectedRepository]);
+
+  async function requestPullRequestReview(
+    pullRequest: DashboardPullRequest
+  ): Promise<void> {
+    if (!selectedInstallationId || !selectedRepository) return;
+    const [owner, repo] = selectedRepository.split("/");
+    if (!owner || !repo) return;
+    const csrfCookie = document.cookie
+      .split("; ")
+      .find((cookie) => cookie.startsWith("reviewpilot_csrf="))
+      ?.slice("reviewpilot_csrf=".length);
+    if (!csrfCookie) {
+      setDashboardError("Your security token is missing. Refresh and try again.");
+      return;
+    }
+    setDashboardError("");
+    setDashboardMessage("");
+    try {
+      const response = await dashboardRequest<{ duplicate: boolean }>(
+        `/api/dashboard/installations/${encodeURIComponent(selectedInstallationId)}` +
+          `/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}` +
+          `/pulls/${pullRequest.number}/review`,
+        {
+          method: "POST",
+          headers: { "x-csrf-token": decodeURIComponent(csrfCookie) }
+        }
+      );
+      setDashboardMessage(
+        response.duplicate
+          ? "This pull request already has a review job for its current commit."
+          : `Review queued for ${selectedRepository} #${pullRequest.number}.`
+      );
+    } catch (requestError) {
+      setDashboardError(
+        requestError instanceof Error
+          ? requestError.message
+          : "Could not queue the pull request review."
+      );
+    }
+  }
+
+  async function logoutFromGitHub(): Promise<void> {
+    const csrfCookie = document.cookie
+      .split("; ")
+      .find((cookie) => cookie.startsWith("reviewpilot_csrf="))
+      ?.slice("reviewpilot_csrf=".length);
+    if (!csrfCookie) {
+      setDashboardError("Your security token is missing. Refresh and try again.");
+      return;
+    }
+    try {
+      await dashboardRequest("/api/auth/logout", {
+        method: "POST",
+        headers: { "x-csrf-token": decodeURIComponent(csrfCookie) }
+      });
+      setDashboardUser(null);
+      setInstallations([]);
+      setRepositories([]);
+      setPullRequests([]);
+      setReviewHistory([]);
+      setSelectedInstallationId("");
+      setSelectedRepository("");
+    } catch (requestError) {
+      setDashboardError(
+        requestError instanceof Error
+          ? requestError.message
+          : "Could not sign out."
+      );
+    }
+  }
 
   const activeFindings =
     mode === "single" ? review?.findings ?? [] : diffReview?.findings ?? [];
@@ -287,17 +574,30 @@ export default function App() {
 
         <div>
           <div className="brand-name">
-            ReviewPilot <span className="phase">PHASE 2</span>
+            ReviewPilot <span className="phase">PR REVIEW</span>
           </div>
           <div className="brand-subtitle">
             PR Diff Intelligence &amp; JavaScript / TypeScript review engine
           </div>
         </div>
 
-        <div className="local-pill">
-          <span />
-          Local analysis
-        </div>
+        {authLoading ? (
+          <div className="local-pill">Checking GitHub…</div>
+        ) : dashboardUser ? (
+          <div className="auth-actions">
+            <span className="local-pill">
+              <span />
+              @{dashboardUser.login}
+            </span>
+            <button className="secondary-button" onClick={() => void logoutFromGitHub()}>
+              Sign out
+            </button>
+          </div>
+        ) : (
+          <a className="review-button" href="/api/auth/github">
+            Connect GitHub
+          </a>
+        )}
       </header>
 
       <section className="intro">
@@ -316,6 +616,154 @@ export default function App() {
           AI-assisted review for actionable findings, changed-line evidence,
           and practical remediation guidance.
         </p>
+      </section>
+
+      <section className="dashboard-panel panel">
+        <div className="dashboard-heading">
+          <div>
+            <h2>GitHub pull request dashboard</h2>
+            <p>Choose an installed repository, review an open PR, and inspect saved results.</p>
+          </div>
+          {dashboardUser?.installUrl && (
+            <a
+              className="secondary-button"
+              href={dashboardUser.installUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              Install ReviewPilot
+            </a>
+          )}
+        </div>
+
+        {!authLoading && !dashboardUser && (
+          <div className="dashboard-empty">
+            <p>Sign in with GitHub to browse repositories and persisted review history.</p>
+            <a className="review-button" href="/api/auth/github">
+              Sign in with GitHub
+            </a>
+          </div>
+        )}
+
+        {dashboardUser && (
+          <>
+            {installations.length === 0 ? (
+              <div className="dashboard-empty">
+                <p>
+                  No active ReviewPilot installation is linked to this account.
+                  Install the GitHub App, then sign in again to refresh access.
+                </p>
+              </div>
+            ) : (
+              <div className="dashboard-selectors">
+                <label>
+                  <span className="field-label">GITHUB ACCOUNT</span>
+                  <select
+                    className="filename-input"
+                    value={selectedInstallationId}
+                    onChange={(event) => {
+                      setSelectedInstallationId(event.target.value);
+                      setDashboardError("");
+                    }}
+                  >
+                    {installations.map((installation) => (
+                      <option key={installation.id} value={installation.id}>
+                        {installation.accountLogin} ({installation.accountType})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  <span className="field-label">REPOSITORY</span>
+                  <select
+                    className="filename-input"
+                    value={selectedRepository}
+                    onChange={(event) => {
+                      setSelectedRepository(event.target.value);
+                      setDashboardError("");
+                    }}
+                  >
+                    {repositories.map((repository) => (
+                      <option key={repository.id} value={repository.fullName}>
+                        {repository.fullName}{repository.isPrivate ? " (private)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
+
+            {dashboardLoading && <p className="meta-sub">Loading GitHub data…</p>}
+            {dashboardError && (
+              <div className="dashboard-alert" role="alert">{dashboardError}</div>
+            )}
+            {dashboardMessage && (
+              <div className="dashboard-success" role="status">{dashboardMessage}</div>
+            )}
+
+            {installations.length > 0 && (
+              <div className="dashboard-columns">
+                <section>
+                  <h3>Open pull requests</h3>
+                  {pullRequests.length === 0 ? (
+                    <p className="meta-sub">No open pull requests found for this repository.</p>
+                  ) : (
+                    <div className="dashboard-list">
+                      {pullRequests.map((pullRequest) => (
+                        <article className="dashboard-item" key={pullRequest.number}>
+                          <div>
+                            <strong>#{pullRequest.number} {pullRequest.title}</strong>
+                            <p>
+                              {pullRequest.headRef} → {pullRequest.baseRef}
+                              {pullRequest.draft ? " · Draft" : ""}
+                            </p>
+                          </div>
+                          <button
+                            className="review-button"
+                            onClick={() => void requestPullRequestReview(pullRequest)}
+                          >
+                            Queue review
+                          </button>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                </section>
+                <section>
+                  <h3>Recent saved reviews</h3>
+                  {reviewHistory.length === 0 ? (
+                    <p className="meta-sub">No saved reviews yet.</p>
+                  ) : (
+                    <div className="dashboard-list">
+                      {reviewHistory.map((item) => (
+                        <details className="dashboard-item history-item" key={item.id}>
+                          <summary>
+                            <strong>{item.repository} #{item.pullRequestNumber}</strong>
+                            <span className={`risk-badge risk-${item.riskLevel.toLowerCase()}`}>
+                              {item.riskLevel}
+                            </span>
+                            <p>
+                              Code Strength {item.codeStrengthScore}/100 ·{" "}
+                              {new Date(item.createdAt).toLocaleString()}
+                            </p>
+                            <p>{item.summary}</p>
+                          </summary>
+                          {item.findings.map((finding) => (
+                            <div className="history-finding" key={finding.id}>
+                              <strong>{finding.severity}: {finding.title}</strong>
+                              <p>{finding.filePath}:{finding.line} · {finding.description}</p>
+                              <p>{finding.recommendation}</p>
+                            </div>
+                          ))}
+                        </details>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
+          </>
+        )}
       </section>
 
       <section className="workspace">
@@ -812,8 +1260,8 @@ export default function App() {
       </section>
 
       <footer>
-        Prototype · AI-assisted review is best-effort · Phase 2 PR Diff
-        Intelligence · Validate findings before merging
+        AI-assisted review is best-effort · Verify findings before merging ·
+        GitHub App integration available
       </footer>
     </main>
   );

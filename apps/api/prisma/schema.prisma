@@ -1,0 +1,245 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum InstallationStatus {
+  ACTIVE
+  SUSPENDED
+  DELETED
+}
+
+enum WebhookDeliveryStatus {
+  RECEIVED
+  PROCESSED
+  IGNORED
+  FAILED
+}
+
+enum ReviewJobStatus {
+  RECEIVED
+  PENDING
+  QUEUED
+  PROCESSING
+  COMPLETED
+  FAILED
+  SUPERSEDED
+}
+
+enum OutboxEventStatus {
+  PENDING
+  PROCESSING
+  DISPATCHED
+  FAILED
+}
+
+enum PrPublicationStatus {
+  PENDING
+  PUBLISHING
+  PUBLISHED
+  FAILED
+}
+
+enum PrCommentKind {
+  SUMMARY
+  INLINE
+}
+
+enum PrCommentStatus {
+  ACTIVE
+  RESOLVED
+  OUTDATED
+  FAILED
+}
+
+model Installation {
+  id             String             @id @default(cuid())
+  installationId Int                @unique
+  accountLogin   String
+  accountType    String
+  status         InstallationStatus @default(ACTIVE)
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  deletedAt      DateTime?
+
+  webhookDeliveries WebhookDelivery[]
+  reviewJobs        ReviewJob[]
+
+  @@index([status])
+  @@index([accountLogin])
+}
+
+model WebhookDelivery {
+  id                  String                @id @default(cuid())
+  deliveryId          String                @unique
+  event               String
+  action              String
+  installationId      Int
+  repositoryId        Int?
+  pullRequestNumber   Int?
+  headSha             String?
+  status              WebhookDeliveryStatus @default(RECEIVED)
+  receivedAt          DateTime              @default(now())
+  processedAt         DateTime?
+  errorCode           String?
+  installationRefId   String?
+  installation        Installation?         @relation(fields: [installationRefId], references: [id], onDelete: SetNull)
+
+  @@index([installationId, receivedAt])
+  @@index([event, action])
+  @@index([status])
+}
+
+model ReviewJob {
+  id                  String          @id @default(cuid())
+  sequence            Int             @default(autoincrement())
+  jobId               String          @unique
+  installationId      Int
+  repositoryId        Int
+  repositoryOwner     String
+  repositoryName      String
+  pullRequestNumber   Int
+  baseSha             String
+  headSha             String
+  status              ReviewJobStatus @default(RECEIVED)
+  attempts            Int             @default(0)
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+  startedAt           DateTime?
+  completedAt         DateTime?
+  errorCode           String?
+  installationRefId   String?
+  installation        Installation?   @relation(fields: [installationRefId], references: [id], onDelete: SetNull)
+  outboxEvents        OutboxEvent[]
+  reviewResult        ReviewResult?
+
+  @@index([installationId, repositoryId, pullRequestNumber])
+  @@index([installationId, repositoryId, pullRequestNumber, createdAt, sequence, id])
+  @@index([repositoryId, pullRequestNumber, createdAt])
+  @@index([status, createdAt])
+  @@index([headSha])
+}
+
+model OutboxEvent {
+  id             String            @id @default(cuid())
+  eventType      String
+  aggregateId    String
+  payload        Json
+  status         OutboxEventStatus @default(PENDING)
+  attempts       Int               @default(0)
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @default(now()) @updatedAt
+  processedAt    DateTime?
+  lockedAt       DateTime?
+  lockedBy       String?
+  leaseExpiresAt DateTime?
+  nextRetryAt    DateTime?
+  lastError      String?
+  reviewJobId    String?
+  reviewJob      ReviewJob?        @relation(fields: [reviewJobId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([status, leaseExpiresAt])
+  @@index([status, nextRetryAt, createdAt])
+  @@index([aggregateId])
+}
+
+model ReviewResult {
+  id                     String          @id @default(cuid())
+  reviewJobId            String          @unique
+  installationId         Int
+  repositoryId           Int
+  pullRequestNumber      Int
+  headSha                String
+  riskLevel              String
+  codeStrengthScore      Int
+  summary                String
+  aiReviewStatus         String
+  aiReviewMessage        String?
+  filesReviewedCount        Int                 @default(0)
+  totalFindingsCount        Int                 @default(0)
+  presentedFindingsCount    Int                 @default(0)
+  publicationStatus         PrPublicationStatus @default(PENDING)
+  publishedAt               DateTime?
+  publicationAttempts       Int                 @default(0)
+  publicationErrorCode      String?
+  publicationLockOwner      String?
+  publicationLeaseExpiresAt DateTime?
+  createdAt                 DateTime            @default(now())
+  updatedAt                 DateTime            @updatedAt
+
+  reviewJob ReviewJob            @relation(fields: [reviewJobId], references: [id], onDelete: Cascade)
+  findings  ReviewFinding[]
+  comments  PullRequestComment[]
+
+  @@index([repositoryId, pullRequestNumber, createdAt])
+  @@index([headSha])
+  @@index([publicationStatus, publicationLeaseExpiresAt])
+}
+
+model ReviewFinding {
+  id             String       @id @default(cuid())
+  reviewResultId String
+  findingKey     String
+  ruleId         String
+  severity       String
+  confidence     Float?
+  filePath       String
+  lineNumber     Int
+  title          String
+  description    String
+  recommendation String
+  source         String
+  category       String?
+  analyzer       String?
+  createdAt      DateTime     @default(now())
+
+  reviewResult ReviewResult @relation(fields: [reviewResultId], references: [id], onDelete: Cascade)
+
+  @@unique([reviewResultId, findingKey])
+  @@index([reviewResultId, severity])
+  @@index([filePath, lineNumber])
+}
+
+model PullRequestComment {
+  id                String          @id @default(cuid())
+  installationId    Int
+  repositoryId      Int
+  pullRequestNumber Int
+  kind              PrCommentKind
+  commentKey        String
+  findingKey        String?
+  headSha           String
+  filePath          String?
+  lineNumber        Int?
+  githubCommentId   String?
+  githubReviewId    String?
+  bodyHash          String
+  status            PrCommentStatus @default(ACTIVE)
+  reviewResultId    String?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  reviewResult ReviewResult? @relation(fields: [reviewResultId], references: [id], onDelete: SetNull)
+
+  @@unique([repositoryId, pullRequestNumber, kind, commentKey])
+  @@index([repositoryId, pullRequestNumber, status])
+  @@index([reviewResultId])
+}
+
+model DashboardSession {
+  id               String   @id @default(cuid())
+  sessionTokenHash String   @unique
+  githubUserId     String
+  githubLogin      String
+  installationIds  Json
+  expiresAt        DateTime
+  createdAt        DateTime @default(now())
+
+  @@index([expiresAt])
+  @@index([githubUserId])
+}

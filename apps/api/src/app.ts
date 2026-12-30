@@ -11,9 +11,48 @@ import {
   ReviewRequestSchema,
   type ReviewOptions
 } from "@review-bot/review-engine";
+import {
+  createPersistedWebhookHandler,
+  createQueueWebhookHandler,
+  githubWebhookPlugin,
+  createGitHubAppAuth,
+  createGitHubClientFactory,
+  loadGitHubAppConfigFromEnv,
+  type GitHubWebhookPluginOptions
+} from "./github/index.js";
+import {
+  createPersistenceUnit,
+  createPrismaClient,
+  createDashboardSessionRepository,
+  loadDatabaseConfigFromEnv,
+  type PrismaClientLike,
+  type PersistenceUnit
+} from "./db/index.js";
+import {
+  createReviewQueueManager,
+  loadQueueConfigFromEnv,
+  type ReviewQueueManager
+} from "./queue/index.js";
+import {
+  registerDashboardAuthRoutes
+} from "./auth/dashboard-auth.js";
+import {
+  hasValidDashboardCsrfToken,
+  resolveDashboardSession,
+  type DashboardSessionRepository
+} from "./auth/dashboard-session.js";
+import {
+  registerDashboardRoutes,
+  type DashboardGitHubClientFactory
+} from "./auth/dashboard-routes.js";
 
 export interface BuildAppOptions {
   reviewOptions?: ReviewOptions | undefined;
+  webhookOptions?: GitHubWebhookPluginOptions | undefined;
+  persistence?: PersistenceUnit | undefined;
+  queueManager?: ReviewQueueManager | undefined;
+  dashboardSessionRepository?: DashboardSessionRepository | undefined;
+  githubClientFactory?: DashboardGitHubClientFactory | undefined;
 }
 
 const MAX_DIFF_FILES = 200;
@@ -98,7 +137,7 @@ export async function buildApp(
   await app.register(cors, {
     origin: process.env.WEB_ORIGIN ?? "http://localhost:5173",
     methods: ["GET", "POST"],
-    credentials: false
+    credentials: true
   });
 
   await app.register(rateLimit, {
@@ -107,6 +146,135 @@ export async function buildApp(
   });
 
   app.get("/health", async () => ({ status: "ok" }));
+
+  let ownedPersistence: PersistenceUnit | undefined;
+  let ownedSessionPrisma: PrismaClientLike | undefined;
+  let ownedQueueManager: ReviewQueueManager | undefined;
+  let persistence = options?.persistence;
+  let sessionRepository = options?.dashboardSessionRepository;
+  const dbConfig = loadDatabaseConfigFromEnv();
+
+  if (dbConfig && (!persistence || !sessionRepository)) {
+    const prisma = createPrismaClient(dbConfig);
+    if (!persistence) {
+      ownedPersistence = createPersistenceUnit(prisma);
+      persistence = ownedPersistence;
+    } else {
+      ownedSessionPrisma = prisma;
+    }
+    if (!sessionRepository) {
+      sessionRepository = createDashboardSessionRepository(prisma);
+    }
+  }
+
+  let githubClientFactory = options?.githubClientFactory;
+  const hasGitHubAppConfig = Boolean(
+    process.env.GITHUB_APP_ID?.trim() ||
+      process.env.GITHUB_PRIVATE_KEY?.trim()
+  );
+  if (!githubClientFactory && hasGitHubAppConfig) {
+    const appConfig = loadGitHubAppConfigFromEnv();
+    githubClientFactory = createGitHubClientFactory(
+      createGitHubAppAuth(appConfig)
+    );
+  }
+
+  let webhookOptions: GitHubWebhookPluginOptions =
+    options?.webhookOptions ?? {};
+
+  if (!webhookOptions.eventHandler) {
+    if (persistence) {
+      webhookOptions = {
+        ...webhookOptions,
+        useInMemoryDedup: false,
+        eventHandler: createPersistedWebhookHandler(persistence)
+      };
+    } else {
+      if (options?.queueManager) {
+        webhookOptions = {
+          ...webhookOptions,
+          eventHandler: createQueueWebhookHandler(options.queueManager)
+        };
+      } else {
+        const queueConfig = loadQueueConfigFromEnv();
+        if (queueConfig) {
+          ownedQueueManager = createReviewQueueManager(queueConfig, {
+            onRedisError: (safeMessage) => {
+              app.log.warn({ redisError: safeMessage }, "Redis queue error");
+            }
+          });
+          webhookOptions = {
+            ...webhookOptions,
+            eventHandler: createQueueWebhookHandler(ownedQueueManager)
+          };
+        }
+      }
+    }
+  }
+
+  if (ownedPersistence || ownedSessionPrisma || ownedQueueManager) {
+    app.addHook("onClose", async () => {
+      await ownedPersistence?.close();
+      await ownedSessionPrisma?.$disconnect();
+      await ownedQueueManager?.close();
+    });
+  }
+
+  await app.register(githubWebhookPlugin, webhookOptions);
+
+  if (sessionRepository) {
+    await registerDashboardAuthRoutes(app, { sessionRepository });
+    if (persistence && githubClientFactory) {
+      await registerDashboardRoutes(app, {
+        sessionRepository,
+        persistence,
+        githubClientFactory
+      });
+    } else {
+      app.all("/api/dashboard/*", async (_request, reply) =>
+        reply.code(503).send({
+          error:
+            "Dashboard data is unavailable until PostgreSQL and GitHub App credentials are configured."
+        })
+      );
+    }
+  } else {
+    app.get("/api/auth/me", async (_request, reply) =>
+      reply.code(401).send({ authenticated: false })
+    );
+    app.get("/api/auth/github", async (_request, reply) =>
+      reply.code(503).send({
+        error: "Dashboard login requires DATABASE_URL and OAuth configuration."
+      })
+    );
+    app.get("/api/auth/github/callback", async (_request, reply) =>
+      reply.code(503).send({
+        error: "Dashboard login requires DATABASE_URL and OAuth configuration."
+      })
+    );
+    app.post("/api/auth/logout", async (_request, reply) =>
+      reply.code(401).send({ error: "Authentication required." })
+    );
+  }
+
+  app.addHook("preHandler", async (request, reply) => {
+    if (
+      process.env.NODE_ENV !== "production" ||
+      !["/api/review", "/api/review/diff"].includes(request.url.split("?")[0] ?? "")
+    ) {
+      return;
+    }
+    if (!sessionRepository) {
+      return reply.code(401).send({ error: "Authentication required." });
+    }
+    const session = await resolveDashboardSession(request, sessionRepository);
+    if (!session) {
+      return reply.code(401).send({ error: "Authentication required." });
+    }
+    if (request.method !== "GET" && !hasValidDashboardCsrfToken(request)) {
+      return reply.code(403).send({ error: "Invalid CSRF token." });
+    }
+  });
 
   app.post("/api/review", async (request, reply) => {
     const parsed = ReviewRequestSchema.safeParse(request.body);

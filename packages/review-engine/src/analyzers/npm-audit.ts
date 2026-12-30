@@ -240,7 +240,8 @@ export async function runNpmAuditAnalyzer(
         analyzer: "npm-audit",
         status: "unavailable",
         findings: [],
-        reason: `npm executable "${executable}" was not found.`,
+        reason:
+          "Docker is required to run the allow-listed npm audit analyzer; the Docker runtime or configured command is unavailable.",
         durationMs: Date.now() - startMs
       };
     }
