@@ -173,7 +173,8 @@ export async function runGitleaksAnalyzer(
         analyzer: "gitleaks",
         status: "unavailable",
         findings: [],
-        reason: `Gitleaks executable "${executable}" was not found.`,
+        reason:
+          "Docker is required to run the allow-listed Gitleaks analyzer; the Docker runtime or configured command is unavailable.",
         durationMs: Date.now() - startMs
       };
     }

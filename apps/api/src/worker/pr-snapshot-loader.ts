@@ -15,12 +15,22 @@ export interface LoadedPrSnapshot {
   files: Record<string, string>;
 }
 
-const DEFAULT_MAX_FILES = 50;
+const DEFAULT_MAX_FILES = 100;
 const DEFAULT_MAX_SNAPSHOT_BYTES = 900 * 1024;
+const DEFAULT_FETCH_CONCURRENCY = 6;
 const JS_TS_REGEX = /\.(?:[cm]?[jt]sx?)$/i;
+const TEST_FILE_REGEX = /(?:^|\/)(?:__tests__|tests?)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+
+function getFilePriority(filePath: string): number {
+  if (JS_TS_REGEX.test(filePath)) {
+    return TEST_FILE_REGEX.test(filePath) ? 1 : 0;
+  }
+  return 2;
+}
 
 /**
  * Fetch PR diff and changed-file contents at a pinned `headSha` via GitHub REST API.
+ * Prioritizes non-test JS/TS files so large PRs with docs/SQL/tests never starve source review.
  * Never executes repository code or installs repository dependencies.
  */
 export async function loadPrSnapshot(
@@ -56,30 +66,49 @@ export async function loadPrSnapshot(
   const parsed = parseUnifiedDiff(diff);
   const { included } = filterChangedFiles(parsed.files);
 
+  const fetchCandidates = included
+    .filter((cf) => cf.changeType !== "deleted")
+    .sort((a, b) => getFilePriority(a.path) - getFilePriority(b.path))
+    .slice(0, maxFiles);
+
+  const fetchedContents = new Array<string | null>(fetchCandidates.length).fill(
+    null
+  );
+  let nextIndex = 0;
+  const workerCount = Math.min(
+    DEFAULT_FETCH_CONCURRENCY,
+    fetchCandidates.length
+  );
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        if (idx >= fetchCandidates.length) break;
+        const candidate = fetchCandidates[idx]!;
+        fetchedContents[idx] = await client.getFileContentAtSha(
+          params.owner,
+          params.repo,
+          candidate.path,
+          params.headSha
+        );
+      }
+    })
+  );
+
   const files: Record<string, string> = {};
   let totalBytes = 0;
-  let fetchedCount = 0;
   let hasJsTs = false;
 
-  for (const changedFile of included) {
-    if (changedFile.changeType === "deleted") {
-      continue;
-    }
-    if (fetchedCount >= maxFiles) {
-      break;
-    }
+  for (let i = 0; i < fetchCandidates.length; i += 1) {
+    const changedFile = fetchCandidates[i]!;
     if (JS_TS_REGEX.test(changedFile.path)) {
       hasJsTs = true;
     }
 
-    const content = await client.getFileContentAtSha(
-      params.owner,
-      params.repo,
-      changedFile.path,
-      params.headSha
-    );
-
-    if (content === null) {
+    const content = fetchedContents[i];
+    if (content === null || content === undefined) {
       continue;
     }
 
@@ -90,7 +119,6 @@ export async function loadPrSnapshot(
 
     files[changedFile.path] = content;
     totalBytes += byteLen;
-    fetchedCount += 1;
   }
 
   // Fetch root tsconfig.json (read-only) so isolated TS diagnostics can respect strict options.

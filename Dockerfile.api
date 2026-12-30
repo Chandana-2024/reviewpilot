@@ -1,0 +1,30 @@
+FROM node:22-alpine AS build
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+COPY apps/api/package.json apps/api/package.json
+COPY apps/web/package.json apps/web/package.json
+COPY packages/review-engine/package.json packages/review-engine/package.json
+RUN npm ci
+
+COPY apps/api apps/api
+COPY apps/web apps/web
+COPY packages packages
+COPY tsconfig.base.json ./
+RUN npm run db:generate --workspace @review-bot/api
+RUN npm run build
+
+FROM build AS migrate
+CMD ["npm", "run", "db:migrate", "--workspace", "@review-bot/api"]
+
+FROM build AS production-dependencies
+RUN npm prune --omit=dev
+
+FROM node:22-alpine AS runtime
+RUN apk add --no-cache docker-cli
+WORKDIR /app
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=3001
+COPY --from=production-dependencies --chown=node:node /app /app
+USER node
+EXPOSE 3001
+CMD ["npm", "run", "start", "--workspace", "@review-bot/api"]

@@ -47,6 +47,8 @@ function cloneState(state: MockDbState): MockDbState {
 function createTransactionalMockPrisma(options?: {
   failOutbox?: boolean;
   failDb?: boolean;
+  supportCreateMany?: boolean;
+  forceConcurrentConflictOnFirstFind?: boolean;
 }) {
   let state: MockDbState = {
     installations: new Map(),
@@ -56,6 +58,9 @@ function createTransactionalMockPrisma(options?: {
     seq: 0
   };
   let disconnected = false;
+  let createCalls = 0;
+  let createManyCalls = 0;
+  let findUniqueCalls = 0;
 
   function makeDelegates(targetState?: MockDbState): PrismaClientLike {
     const getTarget = () => targetState ?? state;
@@ -137,6 +142,7 @@ function createTransactionalMockPrisma(options?: {
       },
       webhookDelivery: {
         async create(rawArgs: unknown) {
+          createCalls += 1;
           const s = getTarget();
           const args = rawArgs as {
             data: Omit<WebhookDeliveryRecord, "id" | "receivedAt" | "processedAt" | "errorCode">;
@@ -164,7 +170,59 @@ function createTransactionalMockPrisma(options?: {
           s.deliveries.set(rec.deliveryId, rec);
           return rec;
         },
+        ...(options?.supportCreateMany
+          ? {
+              async createMany(rawArgs: unknown) {
+                createManyCalls += 1;
+                const s = getTarget();
+                const args = rawArgs as {
+                  data: Array<
+                    Omit<
+                      WebhookDeliveryRecord,
+                      "id" | "receivedAt" | "processedAt" | "errorCode"
+                    >
+                  >;
+                  skipDuplicates?: boolean;
+                };
+                let count = 0;
+                for (const item of args.data) {
+                  if (s.deliveries.has(item.deliveryId)) {
+                    if (args.skipDuplicates) {
+                      continue;
+                    }
+                    throw Object.assign(
+                      new Error("Unique constraint failed on deliveryId"),
+                      { code: "P2002" }
+                    );
+                  }
+                  const rec: WebhookDeliveryRecord = {
+                    id: nextId("deliv"),
+                    deliveryId: item.deliveryId,
+                    event: item.event,
+                    action: item.action,
+                    installationId: item.installationId,
+                    repositoryId: item.repositoryId ?? null,
+                    pullRequestNumber: item.pullRequestNumber ?? null,
+                    headSha: item.headSha ?? null,
+                    status: item.status ?? "RECEIVED",
+                    receivedAt: new Date(),
+                    processedAt: null,
+                    errorCode: null,
+                    installationRefId: item.installationRefId ?? null
+                  };
+                  s.deliveries.set(rec.deliveryId, rec);
+                  count += 1;
+                }
+                return { count };
+              }
+            }
+          : {}),
         async findUnique(rawArgs: unknown) {
+          findUniqueCalls += 1;
+          if (options?.forceConcurrentConflictOnFirstFind && findUniqueCalls === 2) {
+            // Simulate a concurrent request racing past findUnique before the winner commits.
+            return null;
+          }
           const s = getTarget();
           const args = rawArgs as { where: { deliveryId: string } };
           return s.deliveries.get(args.where.deliveryId) ?? null;
@@ -344,6 +402,7 @@ function createTransactionalMockPrisma(options?: {
   return {
     getState: () => state,
     isDisconnected: () => disconnected,
+    getCounters: () => ({ createCalls, createManyCalls, findUniqueCalls }),
     prisma: makeDelegates()
   };
 }
@@ -592,6 +651,78 @@ describe("PostgreSQL + Prisma persistence layer (mocked Prisma)", () => {
       "SUPERSEDED"
     );
   });
+
+  it("checks existing deliveryId before inserting and handles concurrent duplicates cleanly without throwing", async () => {
+    const shaA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    // 1. Sequential redelivery is caught by findByDeliveryId without attempting insert.
+    const seqMock = createTransactionalMockPrisma({ supportCreateMany: true });
+    const seqUnit = createPersistenceUnit(seqMock.prisma);
+
+    const first = await seqUnit.recordWebhookDeliveryWithOutbox(
+      makePrEvent(shaA, "seq-deliv-1")
+    );
+    expect(first.duplicateDelivery).toBe(false);
+    expect(seqMock.getCounters().createManyCalls).toBe(1);
+
+    const second = await seqUnit.recordWebhookDeliveryWithOutbox(
+      makePrEvent(shaA, "seq-deliv-1")
+    );
+    expect(second).toMatchObject({
+      duplicateDelivery: true,
+      duplicateJob: false,
+      deliveryId: "seq-deliv-1",
+      jobId: null,
+      outboxEventId: null,
+      reviewJobStatus: null
+    });
+    expect(seqMock.getCounters().createManyCalls).toBe(1);
+    expect(seqMock.getCounters().createCalls).toBe(0);
+
+    // 2. Concurrent race: 2nd request slips past findUnique, hits skipDuplicates ON CONFLICT DO NOTHING.
+    const raceMock = createTransactionalMockPrisma({
+      supportCreateMany: true,
+      forceConcurrentConflictOnFirstFind: true
+    });
+    const raceUnit = createPersistenceUnit(raceMock.prisma);
+
+    const winner = await raceUnit.recordWebhookDeliveryWithOutbox(
+      makePrEvent(shaA, "race-deliv-1")
+    );
+    expect(winner.duplicateDelivery).toBe(false);
+
+    const loser = await raceUnit.recordWebhookDeliveryWithOutbox(
+      makePrEvent(shaA, "race-deliv-1")
+    );
+    expect(loser).toMatchObject({
+      duplicateDelivery: true,
+      duplicateJob: false,
+      deliveryId: "race-deliv-1",
+      jobId: null,
+      outboxEventId: null,
+      reviewJobStatus: null
+    });
+    expect(raceMock.getState().outbox).toHaveLength(1);
+    expect(raceMock.getState().jobs.size).toBe(1);
+
+    // 3. Concurrent race on mock without createMany still falls back safely to P2002 catch.
+    const fallbackMock = createTransactionalMockPrisma({
+      supportCreateMany: false,
+      forceConcurrentConflictOnFirstFind: true
+    });
+    const fallbackUnit = createPersistenceUnit(fallbackMock.prisma);
+
+    const fbWinner = await fallbackUnit.recordWebhookDeliveryWithOutbox(
+      makePrEvent(shaA, "race-fallback-1")
+    );
+    expect(fbWinner.duplicateDelivery).toBe(false);
+
+    const fbLoser = await fallbackUnit.recordWebhookDeliveryWithOutbox(
+      makePrEvent(shaA, "race-fallback-1")
+    );
+    expect(fbLoser.duplicateDelivery).toBe(true);
+    expect(fallbackMock.getState().outbox).toHaveLength(1);
+  });
 });
 
 describe("Webhook + PostgreSQL persistence HTTP integration", () => {
@@ -718,5 +849,56 @@ describe.skipIf(!liveDbUrl)("Live PostgreSQL + Prisma integration", () => {
     const client = createPrismaClient(cfg);
     await verifyDatabaseConnection(client);
     await closeDatabaseConnection(client);
+  });
+
+  it("handles sequential and concurrent duplicate deliveryId cleanly without aborting PostgreSQL transactions", async () => {
+    const cfg = validateDatabaseConfig({ databaseUrl: liveDbUrl! });
+    const client = createPrismaClient(cfg);
+    const unit = createPersistenceUnit(client);
+    const uniqueSuffix = Date.now();
+    const deliveryId = `live-dup-${uniqueSuffix}`;
+    const sha = "dddddddddddddddddddddddddddddddddddddddd";
+    const event = makePrEvent(sha, deliveryId);
+
+    try {
+      const first = await unit.recordWebhookDeliveryWithOutbox(event);
+      expect(first.duplicateDelivery).toBe(false);
+      expect(first.outboxEventId).toBeTruthy();
+
+      const second = await unit.recordWebhookDeliveryWithOutbox(event);
+      expect(second.duplicateDelivery).toBe(true);
+      expect(second.outboxEventId).toBeNull();
+
+      const concurrentDeliveryId = `live-conc-${uniqueSuffix}`;
+      const concEvent = makePrEvent(sha, concurrentDeliveryId);
+      const [resA, resB] = await Promise.all([
+        unit.recordWebhookDeliveryWithOutbox(concEvent),
+        unit.recordWebhookDeliveryWithOutbox(concEvent)
+      ]);
+      const acceptedCount = [resA, resB].filter((r) => !r.duplicateDelivery).length;
+      const duplicateCount = [resA, resB].filter((r) => r.duplicateDelivery).length;
+      expect(acceptedCount).toBe(1);
+      expect(duplicateCount).toBe(1);
+    } finally {
+      const rawClient = client as unknown as {
+        $executeRawUnsafe?(q: string, ...v: unknown[]): Promise<unknown>;
+      };
+      if (rawClient.$executeRawUnsafe) {
+        await rawClient
+          .$executeRawUnsafe(
+            `DELETE FROM "WebhookDelivery" WHERE "deliveryId" IN ($1, $2)`,
+            deliveryId,
+            `live-conc-${uniqueSuffix}`
+          )
+          .catch(() => {});
+        await rawClient
+          .$executeRawUnsafe(
+            `DELETE FROM "ReviewJob" WHERE "installationId" = 700 AND "repositoryId" = 800 AND "pullRequestNumber" = 42 AND "headSha" = $1`,
+            sha
+          )
+          .catch(() => {});
+      }
+      await closeDatabaseConnection(client);
+    }
   });
 });

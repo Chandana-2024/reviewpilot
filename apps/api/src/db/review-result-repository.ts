@@ -30,6 +30,14 @@ export interface PersistReviewResultOutcome {
   findingsCount: number;
 }
 
+export interface DashboardReviewResultRecord extends ReviewResultRecord {
+  findings: ReviewFindingRecord[];
+  reviewJob: Pick<
+    ReviewJobRecord,
+    "repositoryOwner" | "repositoryName" | "status"
+  > | null;
+}
+
 export interface ReviewResultRepository {
   persistResultAndCompleteJob(
     input: PersistReviewResultInput
@@ -42,6 +50,10 @@ export interface ReviewResultRepository {
   findFindingsByResultId(
     reviewResultId: string
   ): Promise<ReviewFindingRecord[]>;
+  listRecentForInstallations(
+    installationIds: readonly number[],
+    limit: number
+  ): Promise<DashboardReviewResultRecord[]>;
 }
 
 /**
@@ -367,6 +379,34 @@ export function createReviewResultRepository(
         where: { reviewResultId },
         orderBy: { createdAt: "asc" }
       })) as ReviewFindingRecord[];
+    },
+
+    async listRecentForInstallations(
+      installationIds: readonly number[],
+      limit: number
+    ): Promise<DashboardReviewResultRecord[]> {
+      if (
+        installationIds.length === 0 ||
+        !prisma.reviewResult?.findMany
+      ) {
+        return [];
+      }
+      const safeLimit = Math.min(100, Math.max(1, Math.trunc(limit)));
+      return (await prisma.reviewResult.findMany({
+        where: { installationId: { in: [...installationIds] } },
+        orderBy: { createdAt: "desc" },
+        take: safeLimit,
+        include: {
+          findings: { orderBy: { createdAt: "asc" } },
+          reviewJob: {
+            select: {
+              repositoryOwner: true,
+              repositoryName: true,
+              status: true
+            }
+          }
+        }
+      })) as DashboardReviewResultRecord[];
     }
   };
 }

@@ -25,7 +25,10 @@ import {
   type PrReviewJobPayload,
   type ReviewJobProcessor
 } from "../queue/index.js";
-import { createGroqDiffAiReviewer } from "./ai-provider.js";
+import {
+  createGroqDiffAiReviewer,
+  createPrBudgetedAiReviewer
+} from "./ai-provider.js";
 import { loadPrSnapshot } from "./pr-snapshot-loader.js";
 import {
   classifyWorkerError,
@@ -242,10 +245,13 @@ export function createReviewWorkerProcessor(
         return;
       }
 
+      let checkRunId: number | undefined;
+      let reviewGithubClient: ReturnType<
+        GitHubClientFactoryLike["forInstallation"]
+      > | undefined;
       try {
-        const githubClient = options.githubClientFactory.forInstallation(
-          payload.installationId
-        );
+        const githubClient = (reviewGithubClient =
+          options.githubClientFactory.forInstallation(payload.installationId));
 
         // Stale SHA check #1: verify live PR head SHA before fetching files or running analysis.
         const initialPr = await githubClient.getPullRequest(
@@ -284,6 +290,30 @@ export function createReviewWorkerProcessor(
           );
           return;
         }
+
+        checkRunId = await githubClient.startReviewCheckRun?.(
+          payload.repositoryOwner,
+          payload.repositoryName,
+          {
+            headSha: payload.headSha,
+            externalId: jobId,
+            summary: `Reviewing pull request #${payload.pullRequestNumber} at ${payload.headSha.slice(0, 12)}.`
+          }
+        );
+
+        const finishCheckRun = async (
+          conclusion: "success" | "failure" | "cancelled",
+          title: string,
+          summary: string
+        ): Promise<void> => {
+          if (checkRunId === undefined) return;
+          await githubClient.completeReviewCheckRun?.(
+            payload.repositoryOwner,
+            payload.repositoryName,
+            checkRunId,
+            { conclusion, title, summary }
+          );
+        };
 
         // Resume from already-persisted ReviewResult on publication retries without re-running analysis.
         const existingPersisted = claim.job
@@ -343,9 +373,13 @@ export function createReviewWorkerProcessor(
               Boolean(resolvedAiReviewer)
             );
           } else {
+            const perRunAiReviewer =
+              options.aiReviewer === undefined && resolvedAiReviewer
+                ? createPrBudgetedAiReviewer(resolvedAiReviewer)
+                : resolvedAiReviewer;
             const deps: RepositoryReviewDependencies | undefined =
-              resolvedAiReviewer
-                ? { aiReviewer: resolvedAiReviewer }
+              perRunAiReviewer
+                ? { aiReviewer: perRunAiReviewer }
                 : undefined;
 
             reviewResult = await runRepositoryReview(
@@ -377,6 +411,11 @@ export function createReviewWorkerProcessor(
           );
 
           if (postAnalysisPr.state === "closed") {
+            await finishCheckRun(
+              "cancelled",
+              "Review cancelled",
+              "The pull request was closed while ReviewPilot was analyzing it."
+            );
             await options.persistence.reviewJobs.markSupersededIfNotCompleted(
               jobId,
               "PR_CLOSED"
@@ -392,6 +431,11 @@ export function createReviewWorkerProcessor(
             postAnalysisPr.headSha.trim().toLowerCase() !==
             payload.headSha.trim().toLowerCase()
           ) {
+            await finishCheckRun(
+              "cancelled",
+              "Review superseded",
+              "A newer commit was pushed while ReviewPilot was analyzing this pull request."
+            );
             await options.persistence.reviewJobs.markSupersededIfNotCompleted(
               jobId,
               "STALE_HEAD_SHA"
@@ -422,6 +466,11 @@ export function createReviewWorkerProcessor(
             });
 
           if (persisted.stale || !persisted.reviewResult) {
+            await finishCheckRun(
+              "cancelled",
+              "Review superseded",
+              "A newer review job superseded this result."
+            );
             logger?.info?.(
               { jobId, reason: persisted.reason },
               "Skipped persisting stale review result inside DB transaction."
@@ -465,6 +514,15 @@ export function createReviewWorkerProcessor(
           pubOutcome.skippedReason === "stale_head_sha" ||
           pubOutcome.skippedReason === "pr_closed"
         ) {
+          await finishCheckRun(
+            "cancelled",
+            pubOutcome.skippedReason === "pr_closed"
+              ? "Review cancelled"
+              : "Review superseded",
+            pubOutcome.skippedReason === "pr_closed"
+              ? "The pull request was closed before results could be published."
+              : "A newer commit was pushed before results could be published."
+          );
           await options.persistence.reviewJobs.markSupersededIfNotCompleted(
             jobId,
             pubOutcome.skippedReason === "pr_closed"
@@ -492,6 +550,14 @@ export function createReviewWorkerProcessor(
           );
         }
 
+        await finishCheckRun(
+          reviewResult.prRisk === "Critical" || reviewResult.prRisk === "High"
+            ? "failure"
+            : "success",
+          `${reviewResult.prRisk} risk · ${persistedFindingsCount} finding(s)`,
+          reviewResult.summary
+        );
+
         logger?.info?.(
           {
             jobId,
@@ -511,6 +577,35 @@ export function createReviewWorkerProcessor(
         );
       } catch (error) {
         const classified = classifyWorkerError(error);
+        const failedCheckRunClient = reviewGithubClient;
+        if (
+          checkRunId !== undefined &&
+          failedCheckRunClient?.completeReviewCheckRun
+        ) {
+          try {
+            await failedCheckRunClient.completeReviewCheckRun(
+              payload.repositoryOwner,
+              payload.repositoryName,
+              checkRunId,
+              {
+                conclusion: "failure",
+                title: "Review failed",
+                summary: classified.safeMessage
+              }
+            );
+          } catch (checkError) {
+            logger?.warn?.(
+              {
+                jobId,
+                error:
+                  checkError instanceof Error
+                    ? checkError.name
+                    : "UnknownCheckRunError"
+              },
+              "Failed to update GitHub Check Run after review failure."
+            );
+          }
+        }
 
         if (!classified.transient) {
           await options.persistence.reviewJobs

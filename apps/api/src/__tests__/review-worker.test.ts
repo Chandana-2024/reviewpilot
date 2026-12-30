@@ -1,13 +1,19 @@
+import { createHmac } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { Redis } from "ioredis";
 import { describe, expect, it, vi } from "vitest";
+import { buildApp } from "../app.js";
 import {
   calculateCodeStrength,
   calculatePrRisk
 } from "@review-bot/review-engine";
 import {
+  closeDatabaseConnection,
   compareReviewJobOrder,
   createPersistenceUnit,
+  createPrismaClient,
   DatabaseUnavailableError,
+  loadDatabaseConfigFromEnv,
   type InstallationRecord,
   type OutboxEventRecord,
   type PrismaClientLike,
@@ -35,7 +41,9 @@ import {
 } from "../queue/index.js";
 import {
   createGroqDiffAiReviewer,
+  createPrBudgetedAiReviewer,
   createReviewWorkerProcessor,
+  loadPrSnapshot,
   startWorkerRuntime,
   type GitHubClientFactoryLike
 } from "../worker/index.js";
@@ -1366,6 +1374,131 @@ describe("Background PR Review Worker & Result Persistence (mocked)", () => {
     expect(createGroqDiffAiReviewer({ apiKey: "" })).toBeUndefined();
     expect(createGroqDiffAiReviewer({ apiKey: "   " })).toBeUndefined();
   });
+
+  it("skips test files and oversized files in createGroqDiffAiReviewer and enforces per-PR AI budget + 429 circuit breaker", async () => {
+    const makeAiRequest = (filename: string, code: string) => ({
+      filename,
+      code,
+      changedFile: {
+        oldPath: null,
+        newPath: filename,
+        path: filename,
+        changeType: "added" as const,
+        isBinary: false,
+        isEmpty: false,
+        addedLines: [1],
+        deletedLines: [],
+        hunks: [],
+        rawHeader: []
+      },
+      contextPackage: {
+        targetFilePath: filename,
+        tokenBudget: 1000,
+        estimatedTokens: 0,
+        estimatorName: "test",
+        redactedSecretsCount: 0,
+        included: [],
+        excluded: []
+      }
+    });
+
+    const reviewer = createGroqDiffAiReviewer({ apiKey: "gsk_test_budget" })!;
+
+    const testSkip = await reviewer(
+      makeAiRequest("apps/api/src/__tests__/sample.test.ts", "eval('x');")
+    );
+    expect(testSkip.status).toBe("skipped");
+
+    const largeSkip = await reviewer(
+      makeAiRequest("src/huge.ts", "a".repeat(40_000))
+    );
+    expect(largeSkip.status).toBe("skipped");
+
+    let calls = 0;
+    const inner = vi.fn(async () => {
+      calls += 1;
+      if (calls === 2) {
+        return {
+          status: "unavailable" as const,
+          findings: [],
+          message: "429 Rate limit reached"
+        };
+      }
+      return { status: "completed" as const, findings: [], message: "ok" };
+    });
+
+    const budgeted = createPrBudgetedAiReviewer(inner, { maxFilesPerPr: 5 });
+
+    const r1 = await budgeted(makeAiRequest("src/a.ts", "const x = 1;"));
+    const r2 = await budgeted(makeAiRequest("src/b.ts", "const x = 1;"));
+    const r3 = await budgeted(makeAiRequest("src/c.ts", "const x = 1;"));
+    expect(r1.status).toBe("completed");
+    expect(r2.status).toBe("unavailable");
+    expect(r3.status).toBe("unavailable");
+    expect(inner).toHaveBeenCalledTimes(2); // Short-circuited 3rd call after 429
+
+    const capInner = vi.fn(async () => ({
+      status: "completed" as const,
+      findings: [],
+      message: "ok"
+    }));
+    const capped = createPrBudgetedAiReviewer(capInner, { maxFilesPerPr: 1 });
+    expect(
+      (await capped(makeAiRequest("src/1.ts", "const x = 1;"))).status
+    ).toBe("completed");
+    expect(
+      (await capped(makeAiRequest("src/2.ts", "const x = 1;"))).status
+    ).toBe("skipped");
+    expect(capInner).toHaveBeenCalledTimes(1);
+  });
+
+  it("prioritizes non-test JS/TS files in loadPrSnapshot so large PRs never drop source files", async () => {
+    const diff = [
+      "diff --git a/docs/guide.md b/docs/guide.md",
+      "--- a/docs/guide.md",
+      "+++ b/docs/guide.md",
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      "diff --git a/src/__tests__/a.test.ts b/src/__tests__/a.test.ts",
+      "--- a/src/__tests__/a.test.ts",
+      "+++ b/src/__tests__/a.test.ts",
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      "diff --git a/reviewpilot-webhook-test.ts b/reviewpilot-webhook-test.ts",
+      "--- a/reviewpilot-webhook-test.ts",
+      "+++ b/reviewpilot-webhook-test.ts",
+      "@@ -1 +1 @@",
+      "-a",
+      "+eval('x');"
+    ].join("\n");
+
+    const factory = makeGitHubFactory({
+      files: {
+        "docs/guide.md": "# Guide",
+        "src/__tests__/a.test.ts": "test('x', () => {});",
+        "reviewpilot-webhook-test.ts": "eval('x');"
+      },
+      diff
+    });
+    const gh = factory.forInstallation(700);
+
+    const snapshot = await loadPrSnapshot(
+      gh,
+      {
+        owner: "Chandana-2024",
+        repo: "reviewpilot",
+        pullNumber: 42,
+        headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      { maxFiles: 1 }
+    );
+
+    expect(Object.keys(snapshot.files)).toEqual([
+      "reviewpilot-webhook-test.ts"
+    ]);
+  });
 });
 
 // Optional live PostgreSQL + Redis end-to-end verification (skipped unless both live URLs are provided).
@@ -1379,6 +1512,210 @@ describe.skipIf(!liveDbUrl || !liveRedisUrl)(
       const qm = createReviewQueueManager(cfg);
       await qm.verifyReady();
       await qm.close();
+    });
+
+    it("processes signed webhook -> PostgreSQL outbox -> Redis BullMQ worker -> DB persistence across API restart", async () => {
+      const suffix = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+      const installationId = 980000 + (Date.now() % 10000);
+      const repositoryId = 990000 + (Date.now() % 10000);
+      const pullRequestNumber = 777;
+      const headSha = "f1f2f3f4f5f6f7f8f9f0a1b2c3d4e5f6a7b8c9d0";
+      const baseSha = "0102030405060708090a0b0c0d0e0f1011121314";
+      const deliveryId = `live-e2e-${suffix}`;
+      const secret = "live_e2e_webhook_secret_123";
+      const reviewQueueName = `reviewpilot-e2e-review-${suffix}`;
+      const lifecycleQueueName = `reviewpilot-e2e-life-${suffix}`;
+
+      const dbConfig = loadDatabaseConfigFromEnv({
+        DATABASE_URL: liveDbUrl!
+      })!;
+      const prisma = createPrismaClient(dbConfig);
+      const persistence = createPersistenceUnit(prisma);
+      const queueCfg = loadQueueConfigFromEnv({
+        REDIS_URL: liveRedisUrl!,
+        REVIEW_QUEUE_NAME: reviewQueueName,
+        LIFECYCLE_QUEUE_NAME: lifecycleQueueName
+      })!;
+      const queueManager = createReviewQueueManager(queueCfg);
+
+      const jobId = buildPrReviewJobId({
+        installationId,
+        repositoryId,
+        pullRequestNumber,
+        headSha
+      });
+
+      const ghFactory = makeGitHubFactory({
+        initialHeadSha: headSha,
+        diff: [
+          "diff --git a/src/live-test.ts b/src/live-test.ts",
+          "--- a/src/live-test.ts",
+          "+++ b/src/live-test.ts",
+          "@@ -1 +1 @@",
+          "-export const ok = 1;",
+          "+export const bad = eval('1 + 1');"
+        ].join("\n"),
+        files: {
+          "src/live-test.ts": "export const bad = eval('1 + 1');"
+        }
+      });
+      const createIssueSpy = vi.spyOn(
+        ghFactory.forInstallation(installationId),
+        "createIssueComment"
+      );
+
+      const workerHandle = await startWorkerRuntime({
+        env: {
+          OUTBOX_POLL_INTERVAL_MS: "100",
+          OUTBOX_BATCH_SIZE: "10",
+          WORKER_CONCURRENCY: "1"
+        },
+        persistence,
+        queueManager,
+        githubClientFactory: ghFactory,
+        aiReviewer: null,
+        reviewOptions: { enableTypeCheck: false, enableAstContext: false },
+        registerSignalHandlers: false,
+        logger: { info() {}, warn() {}, error() {} }
+      });
+
+      let app1 = await buildApp({
+        persistence,
+        webhookOptions: { webhookSecret: secret, useInMemoryDedup: false }
+      });
+      let app2: Awaited<ReturnType<typeof buildApp>> | undefined;
+
+      try {
+        const body = JSON.stringify({
+          action: "opened",
+          installation: { id: installationId },
+          repository: {
+            id: repositoryId,
+            name: "reviewpilot",
+            full_name: "Chandana-2024/reviewpilot",
+            owner: { login: "Chandana-2024" }
+          },
+          pull_request: {
+            id: 999111,
+            number: pullRequestNumber,
+            title: "Live DB + Redis E2E",
+            state: "open",
+            base: { sha: baseSha, ref: "main" },
+            head: { sha: headSha, ref: "feat/live-e2e" }
+          }
+        });
+        const sig = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+
+        const res1 = await app1.inject({
+          method: "POST",
+          url: "/api/webhooks/github",
+          headers: {
+            "content-type": "application/json",
+            "x-hub-signature-256": sig,
+            "x-github-event": "pull_request",
+            "x-github-delivery": deliveryId
+          },
+          payload: body
+        });
+        expect(res1.statusCode).toBe(202);
+        expect(res1.json().accepted).toBe(true);
+        expect(res1.json().persisted).toBe(true);
+
+        // Wait for OutboxDispatcher -> Redis/BullMQ -> ReviewWorker -> PostgreSQL COMPLETED
+        let finalJob = await persistence.reviewJobs.findByJobId(jobId);
+        for (let i = 0; i < 60; i += 1) {
+          if (finalJob?.status === "COMPLETED") break;
+          await new Promise((r) => setTimeout(r, 150));
+          finalJob = await persistence.reviewJobs.findByJobId(jobId);
+        }
+
+        expect(finalJob?.status).toBe("COMPLETED");
+        const saved = await persistence.reviewResults.findWithFindingsByReviewJobId(
+          finalJob!.id
+        );
+        expect(saved).not.toBeNull();
+        expect(saved!.result.publicationStatus).toBe("PUBLISHED");
+        expect(
+          saved!.findings.some((f) => f.ruleId === "SEC-DYNAMIC-EVAL")
+        ).toBe(true);
+        expect(createIssueSpy).toHaveBeenCalledTimes(1);
+
+        const comments = await persistence.prComments.listByPullRequest(
+          repositoryId,
+          pullRequestNumber
+        );
+        expect(comments.some((c) => c.kind === "SUMMARY")).toBe(true);
+
+        // Simulate API restart and verify PostgreSQL persists state + rejects duplicate deliveryId
+        await app1.close();
+        app2 = await buildApp({
+          persistence,
+          webhookOptions: { webhookSecret: secret, useInMemoryDedup: false }
+        });
+        const resDup = await app2.inject({
+          method: "POST",
+          url: "/api/webhooks/github",
+          headers: {
+            "content-type": "application/json",
+            "x-hub-signature-256": sig,
+            "x-github-event": "pull_request",
+            "x-github-delivery": deliveryId
+          },
+          payload: body
+        });
+        expect(resDup.statusCode).toBe(202);
+        expect(resDup.json()).toMatchObject({
+          accepted: false,
+          status: "duplicate",
+          duplicate: true
+        });
+      } finally {
+        await app1.close().catch(() => {});
+        await app2?.close().catch(() => {});
+        await workerHandle.shutdown("test").catch(() => {});
+        await queueManager.close().catch(() => {});
+
+        const rawClient = prisma as unknown as {
+          $executeRawUnsafe?(q: string, ...v: unknown[]): Promise<unknown>;
+        };
+        if (rawClient.$executeRawUnsafe) {
+          await rawClient
+            .$executeRawUnsafe(
+              `DELETE FROM "PullRequestComment" WHERE "repositoryId" = $1 AND "pullRequestNumber" = $2`,
+              repositoryId,
+              pullRequestNumber
+            )
+            .catch(() => {});
+          await rawClient
+            .$executeRawUnsafe(
+              `DELETE FROM "WebhookDelivery" WHERE "deliveryId" = $1`,
+              deliveryId
+            )
+            .catch(() => {});
+          await rawClient
+            .$executeRawUnsafe(
+              `DELETE FROM "ReviewJob" WHERE "jobId" = $1`,
+              jobId
+            )
+            .catch(() => {});
+        }
+        await closeDatabaseConnection(prisma);
+
+        const cleanupRedis = new Redis(liveRedisUrl!);
+        try {
+          for (const prefix of [
+            `bull:${reviewQueueName}:*`,
+            `bull:${lifecycleQueueName}:*`
+          ]) {
+            const keys = await cleanupRedis.keys(prefix);
+            if (keys.length > 0) {
+              await cleanupRedis.del(...keys);
+            }
+          }
+        } finally {
+          await cleanupRedis.quit();
+        }
+      }
     });
   }
 );

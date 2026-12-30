@@ -230,3 +230,16 @@ model PullRequestComment {
   @@index([repositoryId, pullRequestNumber, status])
   @@index([reviewResultId])
 }
+
+model DashboardSession {
+  id               String   @id @default(cuid())
+  sessionTokenHash String   @unique
+  githubUserId     String
+  githubLogin      String
+  installationIds  Json
+  expiresAt        DateTime
+  createdAt        DateTime @default(now())
+
+  @@index([expiresAt])
+  @@index([githubUserId])
+}

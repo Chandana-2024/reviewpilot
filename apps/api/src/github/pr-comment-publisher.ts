@@ -133,20 +133,63 @@ export function hasSummaryMarker(body: string): boolean {
   return body.includes(SUMMARY_MARKER);
 }
 
+function sanitizeMarkerAttribute(value: string): string {
+  return value
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/"/g, "'")
+    .replace(/--+/g, "-")
+    .replace(/[<>]/g, "")
+    .trim();
+}
+
+function sanitizeInlineCode(value: string): string {
+  return value.replace(/[`\r\n]+/g, " ").trim();
+}
+
+function sanitizeMarkdownOutsideCodeSpans(text: string): string {
+  return text
+    .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt: string) => {
+      const cleanAlt = alt.replace(/[`\r\n]/g, " ").trim();
+      return cleanAlt ? `\`[image: ${cleanAlt}]\`` : "`[image]`";
+    })
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, url: string) => {
+      const cleanLabel = label.trim();
+      const cleanUrl = url.replace(/[`\r\n\s]/g, "");
+      return `${cleanLabel} (\`${cleanUrl}\`)`;
+    })
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+export function sanitizeMarkdownProse(input: string): string {
+  const secretSafe = sanitizeCommentText(input);
+  const parts = secretSafe.split(/(```[\s\S]*?```|`[^`\r\n]*`)/g);
+  return parts
+    .map((part, idx) =>
+      idx % 2 === 1 ? part : sanitizeMarkdownOutsideCodeSpans(part)
+    )
+    .join("");
+}
+
 export function formatInlineCommentBody(params: {
   finding: Finding;
   commentKey: string;
 }): string {
   const { finding, commentKey } = params;
-  const explanation =
-    finding.description?.trim() || finding.explanation.trim();
-  const recommendation =
-    finding.suggestedFix?.trim() || finding.suggestion.trim();
+  const explanation = sanitizeMarkdownProse(
+    finding.description?.trim() || finding.explanation.trim()
+  );
+  const recommendation = sanitizeMarkdownProse(
+    finding.suggestedFix?.trim() || finding.suggestion.trim()
+  );
 
-  const safeRuleAttr = finding.ruleId.replace(/"/g, "'");
+  const safeCommentKey = sanitizeMarkerAttribute(commentKey);
+  const safeRuleAttr = sanitizeMarkerAttribute(finding.ruleId);
+  const safeRuleCode = sanitizeInlineCode(finding.ruleId);
+  const safeTitle = sanitizeMarkdownProse(finding.title.trim());
   const lines = [
-    `<!-- reviewpilot:inline key="${commentKey}" rule="${safeRuleAttr}" -->`,
-    `**[${finding.severity}] ${finding.title}** (\`${finding.ruleId}\`)`,
+    `<!-- reviewpilot:inline key="${safeCommentKey}" rule="${safeRuleAttr}" -->`,
+    `**[${finding.severity}] ${safeTitle}** (\`${safeRuleCode}\`)`,
     "",
     explanation,
     "",
@@ -174,15 +217,20 @@ export function formatResolvedOrOutdatedCommentBody(params: {
       ? "This line/finding moved or is no longer present at this diff location in the latest commit."
       : "This finding was no longer detected in the latest commit.";
 
-  const safeRulePart = params.ruleId
-    ? ` rule="${params.ruleId.replace(/"/g, "'")}"`
+  const safeCommentKey = sanitizeMarkerAttribute(params.commentKey);
+  const safeRule = params.ruleId
+    ? sanitizeMarkerAttribute(params.ruleId)
     : "";
+  const safeRulePart = safeRule ? ` rule="${safeRule}"` : "";
+  const safePrevTitle = params.previousTitle
+    ? sanitizeMarkdownProse(params.previousTitle)
+    : undefined;
   return sanitizeCommentText(
     [
-      `<!-- reviewpilot:inline key="${params.commentKey}"${safeRulePart} state="${stateLabel}" -->`,
+      `<!-- reviewpilot:inline key="${safeCommentKey}"${safeRulePart} state="${stateLabel}" -->`,
       `✅ **${heading}**`,
       "",
-      ...(params.previousTitle ? [`*Previous finding:* ${params.previousTitle}`, ""] : []),
+      ...(safePrevTitle ? [`*Previous finding:* ${safePrevTitle}`, ""] : []),
       detail
     ].join("\n")
   );
@@ -222,7 +270,7 @@ export function formatSummaryCommentBody(params: {
     "",
     `- **Risk Level:** \`${review.prRisk}\``,
     `- **Code Strength:** \`${Math.round(review.codeStrength.score)}/100\``,
-    `- **AI Review:** \`${review.aiReviewStatus}\` — ${sanitizeCommentText(review.aiReviewMessage)}`,
+    `- **AI Review:** \`${review.aiReviewStatus}\` — ${sanitizeMarkdownProse(review.aiReviewMessage)}`,
     `- **Findings:** ${totalCount} total (\`Critical\`: ${counts.critical}, \`High\`: ${counts.high}, \`Medium\`: ${counts.medium}, \`Low\`: ${counts.low}, \`Info\`: ${counts.info}) · ${inlinePublishedCount} active inline comment(s)`
   ];
 
@@ -234,9 +282,11 @@ export function formatSummaryCommentBody(params: {
     lines.push("", "#### Key Findings");
     for (const f of topFindings) {
       const loc = f.filePath
-        ? `\`${normalizeRepoPath(f.filePath)}:${f.inlineCommentLine ?? f.line}\``
+        ? `\`${sanitizeInlineCode(normalizeRepoPath(f.filePath))}:${f.inlineCommentLine ?? f.line}\``
         : "`general`";
-      lines.push(`- **[${f.severity}]** ${loc} — ${f.title} (\`${f.ruleId}\`)`);
+      lines.push(
+        `- **[${f.severity}]** ${loc} — ${sanitizeMarkdownProse(f.title)} (\`${sanitizeInlineCode(f.ruleId)}\`)`
+      );
     }
     if (allFindings.length > topFindings.length) {
       lines.push(
@@ -250,8 +300,10 @@ export function formatSummaryCommentBody(params: {
   if (unmappedFindings.length > 0) {
     lines.push("", "#### Summary-Only Findings (not mapped to PR diff lines)");
     for (const uf of unmappedFindings.slice(0, 5)) {
-      const rec = (uf.suggestedFix ?? uf.suggestion).trim();
-      lines.push(`- **[${uf.severity}]** ${uf.title} (\`${uf.ruleId}\`) — ${rec}`);
+      const rec = sanitizeMarkdownProse((uf.suggestedFix ?? uf.suggestion).trim());
+      lines.push(
+        `- **[${uf.severity}]** ${sanitizeMarkdownProse(uf.title)} (\`${sanitizeInlineCode(uf.ruleId)}\`) — ${rec}`
+      );
     }
     if (unmappedFindings.length > 5) {
       lines.push(

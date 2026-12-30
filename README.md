@@ -1,13 +1,13 @@
 # ReviewPilot — AI-Powered Code Review Bot
 
-**Phase:** Phase 2 (PR Diff Ingestion & Repository Intelligence)  
+**Phase:** GitHub integration and persisted dashboard
 **Stack:** TypeScript, React + Vite, Fastify, Zod, ESLint, `ts-morph`, Groq SDK, Vitest
 
 ReviewPilot combines deterministic static analysis, isolated TypeScript type checking, `ts-morph` AST repository context retrieval, token-budgeted context packaging, optional security tool adapters, and two-pass AI review (detection + evidence validation + verification).
 
 ---
 
-## Phase 2 Architecture
+## Architecture
 
 - `packages/review-engine/src/`
   - `types.ts`: Shared Zod schemas (`ReviewRequestSchema`, `FindingSchema`) and finding contracts supporting GitHub PR integration fields.
@@ -23,8 +23,8 @@ ReviewPilot combines deterministic static analysis, isolated TypeScript type che
   - `diagnostics/`: Isolated TypeScript semantic project type-checking (`typescript.ts`).
   - `analyzers/`: Sandboxed external security adapters (`semgrep.ts`, `gitleaks.ts`, `npm-audit.ts`, `osv-scanner.ts`) via `runner.ts`.
   - `pipeline/`: Unified multi-file PR diff review pipeline (`repository-review.ts`).
-- `apps/api/src/`: Fastify API (`GET /health`, `POST /api/review`, `POST /api/review/diff`), Groq detector (`ai-review.ts`), evidence validator (`ai-evidence-validator.ts`), and AI verifier (`ai-verifier.ts`).
-- `apps/web/src/`: React + Vite interface supporting both Single File and PR Diff review modes.
+- `apps/api/src/`: Fastify review API, GitHub App webhooks, OAuth/session authentication, installation-scoped dashboard APIs, PostgreSQL persistence/outbox, Redis/BullMQ worker, GitHub review comments, and Check Runs.
+- `apps/web/src/`: React + Vite interface for single-file reviews, PR diff reviews, GitHub repository/PR selection, and persisted review history.
 
 ---
 
@@ -63,10 +63,10 @@ ReviewPilot combines deterministic static analysis, isolated TypeScript type che
 | Deterministic (ESLint, TS syntax, regex security) | **Built-in (Always active)** | Runs in memory on every JS/TS review. |
 | Isolated TypeScript Type Checker (`TS-TYPE-*`) | **Built-in (Configurable, default on)** | Gracefully falls back if `tsconfig.json` is missing/invalid; strips untrusted `compilerOptions.plugins`. |
 | AI Detector + Evidence Validator + Verifier (Groq) | **Optional** (`GROQ_API_KEY`) | Returns `aiReviewStatus: "skipped"` if no key, or `"unavailable"` on API/schema error without failing the review. |
-| Semgrep (`semgrep`) | **Optional** (`analyzers.semgrep.enabled`) | Returns `skipped` unless enabled; `unavailable` if executable is missing; `error` on timeout/invalid JSON. |
-| Gitleaks (`gitleaks`) | **Optional** (`analyzers.gitleaks.enabled`) | Runs with `--no-git --redact` and redacts secrets in findings; returns `unavailable` if missing. |
-| npm audit (`npm`) | **Optional** (`analyzers.npmAudit.enabled`) | Requires `package.json` + `package-lock.json`; copies only manifest/lockfile (never `.npmrc`), uses `--ignore-scripts`. |
-| OSV-Scanner (`osv-scanner`) | **Optional** (`analyzers.osvScanner.enabled`) | Scans lockfiles in temp sandbox; cross-tool deduplicated against `npm-audit` by package + CVE/GHSA ID. |
+| Semgrep (`semgrep`) | **Optional** (`analyzers.semgrep.enabled`) | Returns `skipped` unless enabled; requires Docker and its pinned image to be pre-pulled; reports `unavailable` if Docker/image is unavailable and `error` on timeout/invalid JSON. |
+| Gitleaks (`gitleaks`) | **Optional** (`analyzers.gitleaks.enabled`) | Runs with `--no-git --redact` and redacts secrets in findings; requires Docker and its pinned image to be pre-pulled. |
+| npm audit (`npm`) | **Optional** (`analyzers.npmAudit.enabled`) | Requires `package.json` + `package-lock.json`; copies only manifest/lockfile (never `.npmrc`), uses `--ignore-scripts`, and requires the pinned Docker image. |
+| OSV-Scanner (`osv-scanner`) | **Optional** (`analyzers.osvScanner.enabled`) | Scans lockfiles in an isolated Docker container; cross-tool deduplicated against `npm-audit` by package + CVE/GHSA ID. |
 
 Partial failure of any optional analyzer never crashes or invalidates the overall review.
 
@@ -126,20 +126,50 @@ npm run dev
 }
 ```
 
+### Docker Compose stack
+
+Docker Desktop is required. Copy `.env.example` to `.env`, replace the local PostgreSQL password, and start the dashboard and API dependencies:
+
+```powershell
+Copy-Item .env.example .env
+docker compose up --build
+```
+
+The dashboard is at `http://localhost:8080`; the API health check is proxied at `http://localhost:8080/health`. PostgreSQL and Redis use persistent named volumes. To also start the GitHub background worker (required for webhook-driven reviews), configure the GitHub App settings below and run:
+
+```powershell
+docker compose --profile github up --build
+```
+
+Configure the GitHub App OAuth callback as `http://localhost:8080/api/auth/github/callback` and set `GITHUB_OAUTH_CALLBACK_URL` to the same URL. Set the App slug, ID, private key, webhook secret, OAuth client ID, and OAuth client secret in `.env`. For GitHub Check Runs, grant the App Checks write permission; PR review publishing also requires the corresponding Pull requests and Contents permissions. A locally running Compose stack needs a public HTTPS webhook URL (for example, through a trusted development tunnel) to receive GitHub deliveries.
+
+The analyzer images are pinned and use `--pull=never`; pull them before enabling scanners:
+
+```powershell
+docker pull semgrep/semgrep:1.100.0
+docker pull zricethezav/gitleaks:v8.24.2
+docker pull node:22.13.1-alpine
+docker pull ghcr.io/google/osv-scanner:v2.0.2
+```
+
+The API and optional worker mount the Docker socket to launch isolated analyzer containers. On Linux/WSL, set `DOCKER_GID` in `.env` to the socket's group ID (`stat -c %g /var/run/docker.sock`). Access to this socket is effectively host-administrator access. This Compose setup is for local development; production should use a dedicated, isolated Docker daemon or runner and production-grade HTTPS, secrets, and access controls.
+
 Environment variables (`.env`, never commit actual secrets):
 - `GROQ_API_KEY`: Optional Groq API key for two-pass AI review.
 - `GROQ_MODEL`: Optional Groq model override (default `openai/gpt-oss-120b`).
 - `REVIEW_MIN_CONFIDENCE`: Optional confidence threshold `[0, 1]` (default `0.5`).
 - `REVIEW_MAX_COMMENTS`: Optional presentation comment cap (default `25`).
-- `GITHUB_APP_ID`: GitHub App numeric ID (Stage 3).
+- `GITHUB_APP_ID`: GitHub App numeric ID.
 - `GITHUB_PRIVATE_KEY`: GitHub App PEM private key (supports multi-line, `\n`-escaped, or base64-encoded PEM).
 - `GITHUB_WEBHOOK_SECRET`: Shared HMAC-SHA256 webhook secret configured in your GitHub App settings.
-- `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`: Optional GitHub App OAuth client credentials.
+- `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`: GitHub App OAuth client credentials for dashboard sign-in.
+- `GITHUB_OAUTH_CALLBACK_URL`: OAuth callback URL registered with the GitHub App.
+- `GITHUB_APP_SLUG`: GitHub App slug used for the dashboard's installation link.
 - `REDIS_URL`: Redis connection URL (`redis://...` or `rediss://...`) for BullMQ job queuing.
 - `QUEUE_MAX_ATTEMPTS` / `QUEUE_BACKOFF_DELAY_MS` / `QUEUE_JOB_TIMEOUT_MS`: Optional BullMQ retry, exponential backoff, and job lock timeout settings.
 - `DATABASE_URL`: PostgreSQL connection string (`postgresql://user:password@host:5432/reviewpilot?schema=public`) for Prisma persistence.
 
-### `POST /api/webhooks/github` (GitHub App Webhook Receiver — Stage 3 Milestone 3)
+### `POST /api/webhooks/github` (GitHub App Webhook Receiver)
 
 - **Required headers:**
   - `Content-Type: application/json`
@@ -155,11 +185,11 @@ Environment variables (`.env`, never commit actual secrets):
   - `X-Hub-Signature-256` is verified against the raw bytes using HMAC-SHA256 with `GITHUB_WEBHOOK_SECRET` and `crypto.timingSafeEqual` before parsing JSON or trusting any payload fields.
   - Payload structures, repository/owner identifiers, installation IDs, and SHAs are strictly validated with Zod; webhook secrets, signatures, and raw payloads are never logged.
   - Accepted non-duplicate events return `202 Accepted` immediately; unsupported events/actions return `202` with `status: "ignored"` without invoking downstream handlers.
-- **Current Stage 3 Milestone 4 behavior:** Validated webhook events are normalized (without raw payloads or secrets) and enqueued into Redis-backed BullMQ queues (`reviewpilot-pr-reviews` for PR reviews, `reviewpilot-installation-lifecycle` for installation events) with deterministic job IDs (`pr-review__inst-<id>__repo-<id>__pr-<num>__sha-<sha>`). Delivery IDs are only marked seen after queue insertion succeeds; if Redis is unavailable or unconfigured (`REDIS_URL`), the webhook returns `503` so GitHub can retry. Permanently failed jobs are retained in BullMQ's failed set (up to `500` jobs) and can be inspected via `getFailedReviewJobs()` or replayed via `retryFailedReviewJob(jobId)`.
+- **Queueing and retries:** Validated webhook events are normalized (without raw payloads or secrets) and enqueued into Redis-backed BullMQ queues (`reviewpilot-pr-reviews` and `reviewpilot-installation-lifecycle`) with deterministic job IDs. Delivery IDs are only marked seen after queue insertion succeeds; if Redis is unavailable or unconfigured, the webhook returns `503` so GitHub can retry. Permanently failed jobs are retained in BullMQ's failed set (up to `500` jobs) and can be inspected or replayed through the queue APIs.
 
-### Local Redis Setup (Windows)
+### Standalone Local Redis Setup (Windows)
 
-Redis is not bundled with ReviewPilot. To run durable queuing locally on Windows:
+Docker Compose includes Redis. To run the API outside Compose and use a separate Redis service:
 
 1. **Option A — Docker Desktop (recommended):**
    ```powershell
@@ -177,9 +207,9 @@ docker exec -it reviewpilot-redis redis-cli ping
 $env:REDIS_LIVE_TEST_URL="redis://127.0.0.1:6379"; npm test --workspace @review-bot/api
 ```
 
-### Local PostgreSQL & Prisma Setup (Windows)
+### Standalone Local PostgreSQL & Prisma Setup (Windows)
 
-PostgreSQL is not bundled with ReviewPilot. When `DATABASE_URL` is configured, webhooks use Prisma's Transactional Outbox pattern (`WebhookDelivery`, `ReviewJob`, `Installation`, and `OutboxEvent` committed in one PostgreSQL transaction) instead of in-memory deduplication.
+Docker Compose includes PostgreSQL and runs migrations before starting the API. When running outside Compose, configure PostgreSQL and `DATABASE_URL`; webhooks then use Prisma's Transactional Outbox pattern (`WebhookDelivery`, `ReviewJob`, `Installation`, and `OutboxEvent` committed in one PostgreSQL transaction) instead of in-memory deduplication.
 
 1. **Option A — Docker Desktop:**
    ```powershell
@@ -214,8 +244,10 @@ npm run build
 ## Security & Known Limitations
 
 - **Untrusted code isolation**: Submitted source code and repository snapshots are analyzed as text/AST in memory or isolated temporary workspaces. Arbitrary repository npm scripts and `tsconfig` compiler plugins are never executed.
-- **Process sandboxing**: External CLI analyzers run via `execFile` (`shell: false`) with explicit argument arrays, timeouts, output caps, and sanitized environments stripped of `GROQ_API_KEY`, `GITHUB_TOKEN`, and `.npmrc` tokens.
+- **Process sandboxing**: External CLI analyzers run in allow-listed Docker images via `execFile` (`shell: false`) with explicit argument arrays, timeouts, output caps, read-only input volumes, resource limits, and sanitized environments stripped of `GROQ_API_KEY`, `GITHUB_TOKEN`, and `.npmrc` tokens. Analyzer execution fails closed if Docker is unavailable.
+- **Docker socket**: The local Compose API and GitHub worker have Docker socket access for analyzer execution. Anyone who can control these containers can potentially control the Docker host; do not expose this Compose configuration as a production security boundary.
 - **Path validation**: Requests reject `..`, null bytes, drive-letter paths, and absolute paths.
 - **Partial call graphs**: Static AST analysis cannot completely resolve dynamic imports (`import(expr)`), reflection, or missing third-party packages; these limitations are surfaced explicitly.
 - **Unmeasured metrics**: Testing and Performance Code Strength dimensions remain `unavailable` until real test/benchmark signals are supplied in Phase 3+.
-- **Stage 3 status (Milestones 2–5):** GitHub App authentication, installation token caching, Octokit PR/diff/file retrieval, raw-body HMAC-SHA256 webhook verification, Redis-backed BullMQ queuing, and PostgreSQL/Prisma persistence (Transactional Outbox) are implemented. Outbox dispatching, full production background worker execution, automated PR review publishing, Check Runs, and Docker sandboxing are pending upcoming Stage 3 milestones.
+- **Implemented**: GitHub OAuth dashboard sessions, installation-scoped repository/PR browsing and review history, GitHub App webhook ingestion, PostgreSQL transactional outbox, Redis/BullMQ worker, PR review publishing, Check Runs, and Docker-isolated analyzers.
+- **Not production-complete**: Deploy behind HTTPS with managed secrets and a dedicated isolated analyzer runner; validate OAuth, GitHub webhook delivery, permissions, and Check Run lifecycle against a configured GitHub App before production use. Real test-coverage and performance score inputs and deployment/operational monitoring remain future work.

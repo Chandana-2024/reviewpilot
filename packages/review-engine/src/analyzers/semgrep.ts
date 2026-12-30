@@ -197,7 +197,8 @@ export async function runSemgrepAnalyzer(
         analyzer: "semgrep",
         status: "unavailable",
         findings: [],
-        reason: `Semgrep executable "${executable}" was not found.`,
+        reason:
+          "Docker is required to run the allow-listed Semgrep analyzer; the Docker runtime or configured command is unavailable.",
         durationMs: Date.now() - startMs
       };
     }

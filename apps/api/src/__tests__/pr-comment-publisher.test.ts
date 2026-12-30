@@ -19,6 +19,8 @@ import {
 import {
   buildPrInlineCommentKey,
   extractInlineMarkerKey,
+  formatInlineCommentBody,
+  formatResolvedOrOutdatedCommentBody,
   GitHubApiError,
   mapFindingsToGitHubInlineComments,
   publishPullRequestReview,
@@ -1652,6 +1654,7 @@ index 1111111..2222222 100644
     const commentKey = buildPrInlineCommentKey(finding);
 
     let createReviewAttempts = 0;
+    const checkRuns: Array<{ id: number; external_id: string }> = [];
     const octokitMock = {
       rest: {
         apps: { getInstallation: vi.fn() },
@@ -1711,6 +1714,20 @@ index 1111111..2222222 100644
               });
             }
           )
+        },
+        checks: {
+          listForRef: vi.fn(async () => ({
+            data: { check_runs: [...checkRuns] }
+          })),
+          create: vi.fn(async (args: { external_id: string }) => {
+            const run = {
+              id: 9003,
+              external_id: args.external_id
+            };
+            checkRuns.push(run);
+            return { data: { id: run.id } };
+          }),
+          update: vi.fn(async () => ({ data: {} }))
         },
         issues: {
           listComments: vi.fn(async () => ({
@@ -1811,6 +1828,8 @@ index 1111111..2222222 100644
     expect(ghStore.reviewComments).toHaveLength(1);
     expect(ghStore.issueComments).toHaveLength(1);
     expect(db.state.jobs.get(jobId)?.status).toBe("COMPLETED");
+    expect(octokitMock.rest.checks.create).toHaveBeenCalledTimes(1);
+    expect(octokitMock.rest.checks.update).toHaveBeenCalled();
     const dbRecord = await persistence.prComments.listByPullRequest(800, 42);
     const adoptedInline = dbRecord.find(
       (r) => r.kind === "INLINE" && r.commentKey === commentKey
@@ -1876,5 +1895,66 @@ index 1111111..2222222 100644
     await processor.processPullRequestReview(payload, { jobId, attemptsMade: 0 });
     expect(reviewRuns).toBe(1);
     expect(db.state.jobs.get(jobId)?.status).toBe("COMPLETED");
+  });
+
+  it("sanitizes HTML comment marker delimiters in ruleId without breaking marker extraction or deduplication", () => {
+    const key = "abc123def456";
+    const finding = makeFinding({
+      ruleId: 'AI-INJECT" --> <script>alert(1)</script>\n--!>'
+    });
+
+    const inlineBody = formatInlineCommentBody({ finding, commentKey: key });
+    const firstLine = inlineBody.split("\n")[0]!;
+    expect(firstLine).toMatch(/^<!-- reviewpilot:inline .* -->$/);
+    expect(firstLine).not.toContain("<script>");
+    // Only the closing " -->" at the very end of the marker line may exist.
+    expect(firstLine.indexOf("-->")).toBe(firstLine.length - 3);
+
+    const parsedInline = extractInlineMarkerKey(inlineBody);
+    expect(parsedInline.key).toBe(key);
+    expect(parsedInline.ruleId).toBe("AI-INJECT' - scriptalert(1)/script -!");
+    expect(parsedInline.ruleId).not.toContain("--");
+    expect(parsedInline.ruleId).not.toContain("<");
+    expect(parsedInline.ruleId).not.toContain(">");
+
+    const resolvedBody = formatResolvedOrOutdatedCommentBody({
+      commentKey: key,
+      headSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      status: "OUTDATED",
+      ruleId: 'AI-RULE"-->'
+    });
+    const resolvedFirstLine = resolvedBody.split("\n")[0]!;
+    expect(resolvedFirstLine.indexOf("-->")).toBe(resolvedFirstLine.length - 3);
+    expect(extractInlineMarkerKey(resolvedBody)).toEqual({
+      key,
+      ruleId: "AI-RULE'-",
+      state: "outdated"
+    });
+  });
+
+  it("neutralizes raw HTML tags, tracking-pixel images, and disguised Markdown links in PR comments while preserving inline code", () => {
+    const finding = makeFinding({
+      ruleId: "AI-XSS`injection",
+      title: 'Fix <img src="https://evil.example/px.png"> in `Promise<void>`',
+      description:
+        "See ![pixel](https://tracker.example/p.png) and [Click to verify](https://phishing.example/login) or <script>alert(1)</script>.",
+      suggestedFix: "Use `Array<string>` safely."
+    });
+
+    const inlineBody = formatInlineCommentBody({
+      finding,
+      commentKey: "safe-key-1"
+    });
+
+    expect(inlineBody).toContain("`Promise<void>`");
+    expect(inlineBody).toContain("`Array<string>`");
+    expect(inlineBody).not.toContain("<img ");
+    expect(inlineBody).not.toContain("<script>");
+    expect(inlineBody).not.toContain("![pixel]");
+    expect(inlineBody).not.toContain("[Click to verify](https://phishing.example/login)");
+    expect(inlineBody).toContain("&lt;script&gt;");
+    expect(inlineBody).toContain("`[image: pixel]`");
+    expect(inlineBody).toContain("Click to verify (`https://phishing.example/login`)");
+    expect(inlineBody).toContain("(`AI-XSS injection`)");
   });
 });

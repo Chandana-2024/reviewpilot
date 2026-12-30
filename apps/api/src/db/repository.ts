@@ -28,7 +28,6 @@ import {
 import {
   DatabaseUnavailableError,
   isReviewJobNewerThan,
-  isUniqueConstraintError,
   type InstallationStatus,
   type OutboxEventRecord,
   type ReviewJobStatus
@@ -114,30 +113,27 @@ export function createPersistenceUnit(
           const headSha =
             event.event === "pull_request" ? event.pullRequest.headSha : null;
 
-          try {
-            await txWebhooks.create({
+          const deliveryInsert = await txWebhooks.createIfNotExists({
+            deliveryId: event.deliveryId,
+            event: event.event,
+            action: event.action,
+            installationId: event.installationId,
+            repositoryId: repoId,
+            pullRequestNumber: prNumber,
+            headSha,
+            status: "RECEIVED",
+            installationRefId: existingInst?.id ?? null
+          });
+
+          if (!deliveryInsert.created) {
+            return {
+              duplicateDelivery: true,
+              duplicateJob: false,
               deliveryId: event.deliveryId,
-              event: event.event,
-              action: event.action,
-              installationId: event.installationId,
-              repositoryId: repoId,
-              pullRequestNumber: prNumber,
-              headSha,
-              status: "RECEIVED",
-              installationRefId: existingInst?.id ?? null
-            });
-          } catch (error) {
-            if (isUniqueConstraintError(error)) {
-              return {
-                duplicateDelivery: true,
-                duplicateJob: false,
-                deliveryId: event.deliveryId,
-                jobId: null,
-                outboxEventId: null,
-                reviewJobStatus: null
-              };
-            }
-            throw error;
+              jobId: null,
+              outboxEventId: null,
+              reviewJobStatus: null
+            };
           }
 
           const { jobId, payload } = normalizeWebhookToJobPayload(event);

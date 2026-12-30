@@ -21,6 +21,10 @@ export interface OctokitLike {
       getInstallation(params: {
         installation_id: number;
       }): Promise<{ data: Record<string, unknown> }>;
+      listReposAccessibleToInstallation?(params: {
+        per_page?: number;
+        page?: number;
+      }): Promise<{ data: Array<Record<string, unknown>> }>;
     };
     repos: {
       get(params: {
@@ -35,6 +39,13 @@ export interface OctokitLike {
       }): Promise<{ data: unknown }>;
     };
     pulls: {
+      list?(params: {
+        owner: string;
+        repo: string;
+        state?: "open" | "closed" | "all";
+        per_page?: number;
+        page?: number;
+      }): Promise<{ data: Array<Record<string, unknown>> }>;
       get(params: {
         owner: string;
         repo: string;
@@ -84,6 +95,39 @@ export interface OctokitLike {
         comment_id: number;
       }): Promise<unknown>;
     };
+    checks?: {
+      listForRef?(params: {
+        owner: string;
+        repo: string;
+        ref: string;
+        check_name?: string;
+        per_page?: number;
+        page?: number;
+      }): Promise<{ data: { check_runs?: Array<Record<string, unknown>> } }>;
+      create?(params: {
+        owner: string;
+        repo: string;
+        name: string;
+        head_sha: string;
+        external_id?: string;
+        status?: "queued" | "in_progress" | "completed";
+        output?: { title: string; summary: string; text?: string };
+      }): Promise<{ data: Record<string, unknown> }>;
+      update?(params: {
+        owner: string;
+        repo: string;
+        check_run_id: number;
+        status?: "queued" | "in_progress" | "completed";
+        conclusion?:
+          | "success"
+          | "failure"
+          | "neutral"
+          | "cancelled"
+          | "timed_out"
+          | "action_required";
+        output?: { title: string; summary: string; text?: string };
+      }): Promise<{ data: Record<string, unknown> }>;
+    };
     issues?: {
       listComments(params: {
         owner: string;
@@ -129,6 +173,26 @@ export interface GitHubClientFactoryOptions {
 export interface GitHubInstallationClient {
   readonly installationId: number;
   getInstallation(): Promise<GitHubInstallationInfo>;
+  listInstallationRepositories?(): Promise<GitHubRepositoryInfo[]>;
+  listOpenPullRequests?(
+    owner: string,
+    repo: string
+  ): Promise<GitHubPullRequestInfo[]>;
+  startReviewCheckRun?(
+    owner: string,
+    repo: string,
+    params: { headSha: string; externalId: string; summary: string }
+  ): Promise<number>;
+  completeReviewCheckRun?(
+    owner: string,
+    repo: string,
+    checkRunId: number,
+    params: {
+      conclusion: "success" | "failure" | "cancelled";
+      title: string;
+      summary: string;
+    }
+  ): Promise<void>;
   getRepository(owner: string, repo: string): Promise<GitHubRepositoryInfo>;
   getPullRequest(
     owner: string,
@@ -483,6 +547,207 @@ export function createGitHubClientFactory(
                 permissions
               };
             }
+          );
+        },
+
+        async listInstallationRepositories(): Promise<GitHubRepositoryInfo[]> {
+          return executeWithResilience(
+            installationId,
+            false,
+            async (client) => {
+              const listRepos =
+                client.rest.apps.listReposAccessibleToInstallation;
+              if (!listRepos) {
+                throw new GitHubApiError({
+                  message:
+                    "Octokit apps.listReposAccessibleToInstallation is unavailable.",
+                  status: 500,
+                  code: "API_ERROR"
+                });
+              }
+              const repositories: GitHubRepositoryInfo[] = [];
+              for (let page = 1; page <= 10; page += 1) {
+                const res = await listRepos({ per_page: 100, page });
+                for (const data of res.data) {
+                  const owner = (data.owner ?? {}) as Record<string, unknown>;
+                  const name = String(data.name ?? "");
+                  if (!name) continue;
+                  const login = String(owner.login ?? "");
+                  repositories.push({
+                    id: Number(data.id),
+                    owner: login,
+                    name,
+                    fullName: String(data.full_name ?? `${login}/${name}`),
+                    defaultBranch: String(data.default_branch ?? "main"),
+                    isPrivate: Boolean(data.private)
+                  });
+                }
+                if (res.data.length < 100) break;
+              }
+              return repositories;
+            }
+          );
+        },
+
+        async listOpenPullRequests(
+          owner: string,
+          repo: string
+        ): Promise<GitHubPullRequestInfo[]> {
+          assertRepoIdentifiers(owner, repo);
+          return executeWithResilience(
+            installationId,
+            false,
+            async (client) => {
+              if (!client.rest.pulls.list) {
+                throw new GitHubApiError({
+                  message: "Octokit pulls.list is unavailable.",
+                  status: 500,
+                  code: "API_ERROR"
+                });
+              }
+              const pullRequests: GitHubPullRequestInfo[] = [];
+              for (let page = 1; page <= 5; page += 1) {
+                const res = await client.rest.pulls.list({
+                  owner,
+                  repo,
+                  state: "open",
+                  per_page: 100,
+                  page
+                });
+                for (const item of res.data) {
+                  const base = (item.base ?? {}) as Record<string, unknown>;
+                  const head = (item.head ?? {}) as Record<string, unknown>;
+                  pullRequests.push({
+                    id: Number(item.id),
+                    number: Number(item.number),
+                    title: String(item.title ?? ""),
+                    state: item.state === "closed" ? "closed" : "open",
+                    draft: Boolean(item.draft),
+                    baseSha: String(base.sha ?? ""),
+                    headSha: String(head.sha ?? ""),
+                    baseRef: String(base.ref ?? ""),
+                    headRef: String(head.ref ?? ""),
+                    changedFiles: Number(item.changed_files ?? 0),
+                    additions: Number(item.additions ?? 0),
+                    deletions: Number(item.deletions ?? 0)
+                  });
+                }
+                if (res.data.length < 100) break;
+              }
+              return pullRequests;
+            }
+          );
+        },
+
+        async startReviewCheckRun(
+          owner: string,
+          repo: string,
+          params: { headSha: string; externalId: string; summary: string }
+        ): Promise<number> {
+          assertRepoIdentifiers(owner, repo);
+          return executeWithResilience(
+            installationId,
+            false,
+            async (client) => {
+              const checks = client.rest.checks;
+              if (!checks?.create || !checks.update) {
+                throw new GitHubApiError({
+                  message: "GitHub Checks API is unavailable.",
+                  status: 500,
+                  code: "API_ERROR"
+                });
+              }
+              const externalId = params.externalId.slice(0, 255);
+              const existing = checks.listForRef
+                ? await checks.listForRef({
+                    owner,
+                    repo,
+                    ref: params.headSha,
+                    check_name: "ReviewPilot",
+                    per_page: 100,
+                    page: 1
+                  })
+                : null;
+              const matchingRun = existing?.data.check_runs?.find(
+                (run) =>
+                  run.external_id === externalId &&
+                  typeof run.id === "number"
+              );
+              if (matchingRun && typeof matchingRun.id === "number") {
+                await checks.update({
+                  owner,
+                  repo,
+                  check_run_id: matchingRun.id,
+                  status: "in_progress",
+                  output: {
+                    title: "Review in progress",
+                    summary: params.summary.slice(0, 60_000)
+                  }
+                });
+                return matchingRun.id;
+              }
+              const created = await checks.create({
+                owner,
+                repo,
+                name: "ReviewPilot",
+                head_sha: params.headSha,
+                external_id: externalId,
+                status: "in_progress",
+                output: {
+                  title: "Review in progress",
+                  summary: params.summary.slice(0, 60_000)
+                }
+              });
+              const checkRunId = Number(created.data.id);
+              if (!Number.isSafeInteger(checkRunId) || checkRunId <= 0) {
+                throw new GitHubApiError({
+                  message: "GitHub returned an invalid Check Run ID.",
+                  status: 502,
+                  code: "API_ERROR"
+                });
+              }
+              return checkRunId;
+            },
+            { retryTransient5xx: false }
+          );
+        },
+
+        async completeReviewCheckRun(
+          owner: string,
+          repo: string,
+          checkRunId: number,
+          params: {
+            conclusion: "success" | "failure" | "cancelled";
+            title: string;
+            summary: string;
+          }
+        ): Promise<void> {
+          assertRepoIdentifiers(owner, repo);
+          assertPositiveInt(checkRunId, "checkRunId");
+          return executeWithResilience(
+            installationId,
+            false,
+            async (client) => {
+              if (!client.rest.checks?.update) {
+                throw new GitHubApiError({
+                  message: "GitHub Checks API is unavailable.",
+                  status: 500,
+                  code: "API_ERROR"
+                });
+              }
+              await client.rest.checks.update({
+                owner,
+                repo,
+                check_run_id: checkRunId,
+                status: "completed",
+                conclusion: params.conclusion,
+                output: {
+                  title: params.title.slice(0, 255),
+                  summary: params.summary.slice(0, 60_000)
+                }
+              });
+            },
+            { retryTransient5xx: false }
           );
         },
 

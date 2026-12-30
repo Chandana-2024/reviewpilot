@@ -7,4 +7,5 @@ export * from "./review-job-repository.js";
 export * from "./review-result-repository.js";
 export * from "./pr-comment-repository.js";
 export * from "./outbox-repository.js";
+export * from "./dashboard-session-repository.js";
 export * from "./repository.js";

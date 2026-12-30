@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { Redis } from "ioredis";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { UnrecoverableError } from "bullmq";
@@ -376,8 +377,8 @@ describe("Webhook + BullMQ queue HTTP integration", () => {
   beforeEach(() => {
     vi.stubEnv("GITHUB_WEBHOOK_SECRET", secret);
     vi.stubEnv("REDIS_URL", "");
+    vi.stubEnv("DATABASE_URL", "");
   });
-
   afterEach(async () => {
     await app?.close();
     app = undefined;
@@ -557,5 +558,111 @@ describe.skipIf(!liveRedisUrl)("Live Redis + BullMQ integration", () => {
     );
     expect(res.jobId).toContain("pr-review__");
     await manager.close();
+  });
+
+  it("processes jobs with real BullMQ worker, retries transient failures with backoff, stops on PermanentJobError, and prevents duplicates", async () => {
+    const suffix = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    const reviewQueueName = `reviewpilot-live-test-review-${suffix}`;
+    const lifecycleQueueName = `reviewpilot-live-test-life-${suffix}`;
+
+    const cfg = validateQueueConfig({
+      redisUrl: liveRedisUrl!,
+      reviewQueueName,
+      lifecycleQueueName,
+      attempts: 3,
+      backoffDelayMs: 150
+    });
+    const manager = createReviewQueueManager(cfg);
+    await manager.verifyReady();
+
+    const transientSha = "1212121212121212121212121212121212121212";
+    const permSha = "3434343434343434343434343434343434343434";
+    const attemptCounts = new Map<string, number>();
+
+    let resolveTransientDone!: () => void;
+    const transientDone = new Promise<void>((r) => {
+      resolveTransientDone = r;
+    });
+
+    const workerHandle = manager.createWorker(
+      {
+        async processPullRequestReview(payload) {
+          const count = (attemptCounts.get(payload.headSha) ?? 0) + 1;
+          attemptCounts.set(payload.headSha, count);
+          if (payload.headSha === permSha) {
+            throw new PermanentJobError("Invalid PR", "PERMANENT_TEST");
+          }
+          if (payload.headSha === transientSha && count === 1) {
+            throw new Error("Simulated transient network error");
+          }
+          if (payload.headSha === transientSha && count >= 2) {
+            resolveTransientDone();
+          }
+        }
+      },
+      { concurrency: 1 }
+    );
+
+    try {
+      const firstEnqueue = await manager.enqueueWebhookEvent(
+        makePrEvent(transientSha, `live-retry-${suffix}`)
+      );
+      expect(firstEnqueue.enqueued).toBe(true);
+      expect(firstEnqueue.duplicateJob).toBe(false);
+
+      // Duplicate job for same headSha is prevented
+      const dupEnqueue = await manager.enqueueWebhookEvent(
+        makePrEvent(transientSha, `live-dup-${suffix}`)
+      );
+      expect(dupEnqueue.enqueued).toBe(false);
+      expect(dupEnqueue.duplicateJob).toBe(true);
+      expect(dupEnqueue.jobId).toBe(firstEnqueue.jobId);
+
+      // Permanent error stops after 1 attempt without retrying
+      await manager.enqueueWebhookEvent(
+        makePrEvent(permSha, `live-perm-${suffix}`)
+      );
+
+      await Promise.race([
+        transientDone,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error("Timed out waiting for BullMQ retry")),
+            15_000
+          )
+        )
+      ]);
+
+      // Wait briefly for permanent failure state to settle in Redis
+      for (let i = 0; i < 20; i += 1) {
+        const failed = await manager.getFailedReviewJobs(10);
+        if (failed.some((j) => j.data.headSha === permSha)) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+
+      expect(attemptCounts.get(transientSha)).toBe(2);
+      expect(attemptCounts.get(permSha)).toBe(1);
+      const failedJobs = await manager.getFailedReviewJobs(10);
+      expect(failedJobs.some((j) => j.data.headSha === permSha)).toBe(true);
+    } finally {
+      await workerHandle.close();
+      await manager.close();
+      const cleanupRedis = new Redis(liveRedisUrl!);
+      try {
+        for (const prefix of [
+          `bull:${reviewQueueName}:*`,
+          `bull:${lifecycleQueueName}:*`
+        ]) {
+          const keys = await cleanupRedis.keys(prefix);
+          if (keys.length > 0) {
+            await cleanupRedis.del(...keys);
+          }
+        }
+      } finally {
+        await cleanupRedis.quit();
+      }
+    }
   });
 });
