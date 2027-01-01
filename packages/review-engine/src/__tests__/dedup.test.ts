@@ -197,4 +197,122 @@ describe("conservative deduplication", () => {
     const kept = deduplicateFindings(det, [aiDup, aiUnique]);
     expect(kept.map((f) => f.id)).toEqual(["ai-unique"]);
   });
+
+  it("deduplicates cross-tool deterministic findings from external analyzers while normalizing paths", () => {
+    const regexEval = makeFinding({
+      id: "SEC-DYNAMIC-EVAL:4:10",
+      filePath: "src/app.ts",
+      ruleId: "SEC-DYNAMIC-EVAL",
+      analyzer: "deterministic",
+      line: 4,
+      column: 10,
+      evidence: "eval(userInput)",
+      category: "security"
+    });
+    const semgrepEval = makeFinding({
+      id: "semgrep:js-eval:4:10",
+      filePath: "./src/app.ts",
+      ruleId: "javascript.lang.security.audit.eval-detected",
+      title: "Semgrep: eval-detected",
+      analyzer: "semgrep",
+      line: 4,
+      column: 10,
+      evidence: "eval(userInput)",
+      category: "security",
+      suggestedReplacement: "JSON.parse(userInput)"
+    });
+    const regexSecret = makeFinding({
+      id: "SEC-POSSIBLE-HARDCODED-SECRET:10:1",
+      filePath: "src/config.ts",
+      ruleId: "SEC-POSSIBLE-HARDCODED-SECRET",
+      title: "Possible hard-coded secret",
+      analyzer: "deterministic",
+      line: 10,
+      column: 1,
+      evidence: 'const apiKey = "abc12345678";',
+      category: "security"
+    });
+    const gitleaksSecret = makeFinding({
+      id: "gitleaks:generic-api-key:10:1",
+      filePath: "src/config.ts",
+      ruleId: "GITLEAKS-generic-api-key",
+      title: "Secret detected (generic-api-key)",
+      analyzer: "gitleaks",
+      line: 10,
+      column: 1,
+      evidence: 'apiKey = "[REDACTED_SECRET]"',
+      category: "security"
+    });
+
+    const result = deduplicateAllFindings([
+      regexEval,
+      semgrepEval,
+      regexSecret,
+      gitleaksSecret
+    ]);
+    expect(result.findings).toHaveLength(2);
+    expect(result.duplicatesRemoved).toBe(2);
+
+    const evalSurvivor = result.findings.find((f) => f.filePath?.includes("app.ts"));
+    expect(evalSurvivor?.analyzer).toBe("semgrep");
+    expect(evalSurvivor?.suggestedReplacement).toBe("JSON.parse(userInput)");
+
+    const secretSurvivor = result.findings.find((f) => f.filePath?.includes("config.ts"));
+    expect(secretSurvivor?.analyzer).toBe("gitleaks");
+  });
+
+  it("deduplicates cross-plugin ESLint aliases (rules-of-hooks) while keeping unrelated same-line ESLint rules separate", () => {
+    const reactHooksCore = makeFinding({
+      id: "ESLINT-react-hooks/rules-of-hooks:5:20",
+      filePath: "src/Profile.tsx",
+      ruleId: "ESLINT-react-hooks/rules-of-hooks",
+      title: "ESLint: react-hooks/rules-of-hooks",
+      severity: "High",
+      confidence: 0.9,
+      line: 5,
+      column: 20,
+      evidence: "const [name] = useState('Alice');",
+      category: "reliability"
+    });
+    const reactHooksAlias = makeFinding({
+      id: "ESLINT-@eslint-react/rules-of-hooks:5:20",
+      filePath: "src/Profile.tsx",
+      ruleId: "ESLINT-@eslint-react/rules-of-hooks",
+      title: "ESLint: @eslint-react/rules-of-hooks",
+      severity: "High",
+      confidence: 0.9,
+      line: 5,
+      column: 20,
+      evidence: "const [name] = useState('Alice');",
+      category: "reliability"
+    });
+    const unrelatedUnused = makeFinding({
+      id: "ESLINT-@typescript-eslint/no-unused-vars:5:12",
+      filePath: "src/Profile.tsx",
+      ruleId: "ESLINT-@typescript-eslint/no-unused-vars",
+      title: "ESLint: @typescript-eslint/no-unused-vars",
+      severity: "Low",
+      confidence: 0.8,
+      line: 5,
+      column: 12,
+      evidence: "const [name] = useState('Alice');",
+      category: "quality"
+    });
+
+    const deduped = deduplicateAllFindings([
+      reactHooksAlias,
+      reactHooksCore,
+      unrelatedUnused
+    ]);
+    expect(deduped.findings).toHaveLength(2);
+    expect(deduped.duplicatesRemoved).toBe(1);
+    expect(
+      deduped.findings.some((f) => f.ruleId === "ESLINT-react-hooks/rules-of-hooks")
+    ).toBe(true);
+    expect(
+      deduped.findings.some(
+        (f) => f.ruleId === "ESLINT-@typescript-eslint/no-unused-vars"
+      )
+    ).toBe(true);
+  });
 });

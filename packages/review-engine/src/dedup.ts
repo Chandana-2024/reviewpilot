@@ -22,7 +22,8 @@ const SEVERITY_RANK: Record<Severity, number> = {
 const ISSUE_CONCEPTS: ReadonlyArray<{ concept: string; pattern: RegExp }> = [
   {
     concept: "dynamic-eval",
-    pattern: /\bsec-dynamic-eval\b|\beval\b|eval[_-]?(?:injection|execution)/i
+    pattern:
+      /\bsec-dynamic-eval\b|\beval\b|eval[_-]?(?:injection|execution|with[_-]?expression)/i
   },
   {
     concept: "dynamic-function",
@@ -37,19 +38,24 @@ const ISSUE_CONCEPTS: ReadonlyArray<{ concept: string; pattern: RegExp }> = [
   {
     concept: "hardcoded-secret",
     pattern:
-      /\bsec-possible-hardcoded-secret\b|hard[_-]?coded[_-]?(?:secret|credential|password|key|token)|secret[_-]?leak/i
+      /\bsec-possible-hardcoded-secret\b|\bgitleaks[-:]|hard[_-]?coded[_-]?(?:secret|credential|password|key|token)|secret[_-]?leak|generic-api-key|aws-access-token|github-pat|private-key/i
+  },
+  {
+    concept: "command-injection",
+    pattern:
+      /command[_-]?injection|os[_-]?command|shell[_-]?injection|detect-child-process|child[_-]?process/i
+  },
+  {
+    concept: "unsafe-regex",
+    pattern: /detect-unsafe-regex|redos|unsafe[_-]?regex|catastrophic[_-]?backtrack/i
+  },
+  {
+    concept: "non-literal-fs",
+    pattern: /detect-non-literal-fs-filename|path[_-]?traversal|directory[_-]?traversal/i
   },
   {
     concept: "sql-injection",
     pattern: /\bsqli\b|sql[_-]?injection/i
-  },
-  {
-    concept: "command-injection",
-    pattern: /command[_-]?injection|os[_-]?command|shell[_-]?injection/i
-  },
-  {
-    concept: "path-traversal",
-    pattern: /path[_-]?traversal|directory[_-]?traversal/i
   },
   {
     concept: "ssrf",
@@ -104,7 +110,10 @@ const ISSUE_CONCEPTS: ReadonlyArray<{ concept: string; pattern: RegExp }> = [
 ];
 
 function normalizePath(filePath?: string): string {
-  return (filePath ?? "").replace(/\\/g, "/").trim();
+  return (filePath ?? "")
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .trim();
 }
 
 function normalizeEvidence(evidence: string): string {
@@ -115,7 +124,21 @@ function normalizeRuleId(ruleId: string): string {
   return ruleId
     .trim()
     .toLowerCase()
-    .replace(/^(?:eslint-|ai-|sec-)/, "");
+    .replace(/^(?:eslint-|ai-|sec-|semgrep:|semgrep-|gitleaks:|gitleaks-|osv-|npm-audit-)/, "");
+}
+
+function getEffectiveAnalyzer(finding: Finding): string {
+  if (finding.analyzer && finding.analyzer.trim().length > 0) {
+    return finding.analyzer.trim().toLowerCase();
+  }
+  const lowerRule = finding.ruleId.toLowerCase();
+  if (lowerRule.startsWith("eslint-")) return "eslint";
+  if (lowerRule.startsWith("ts-")) return "typescript";
+  if (lowerRule.startsWith("gitleaks-")) return "gitleaks";
+  if (lowerRule.startsWith("npm-audit-")) return "npm-audit";
+  if (lowerRule.startsWith("osv-")) return "osv-scanner";
+  if (finding.source === "ai") return "ai";
+  return "deterministic";
 }
 
 function normalizeCategory(category?: string): string | null {
@@ -262,14 +285,37 @@ export function areDuplicateFindings(a: Finding, b: Finding): boolean {
     }
   }
 
-  // Deterministic findings from the same analyzer come from explicit static rules at
+  // Deterministic findings from the SAME analyzer come from explicit static rules at
   // exact locations; two different ESLint rules or columns on one line are distinct.
-  if (a.source === "deterministic" && b.source === "deterministic") {
-    return (
-      a.ruleId === b.ruleId &&
-      a.line === b.line &&
-      a.column === b.column
+  // Cross-tool deterministic findings (e.g. Semgrep vs built-in regex, Gitleaks vs regex,
+  // ESLint security vs Semgrep) fall through to conservative concept/range/evidence dedup.
+  const analyzerA = getEffectiveAnalyzer(a);
+  const analyzerB = getEffectiveAnalyzer(b);
+  if (
+    a.source === "deterministic" &&
+    b.source === "deterministic" &&
+    analyzerA === analyzerB
+  ) {
+    if (a.ruleId === b.ruleId && a.line === b.line && a.column === b.column) {
+      return true;
+    }
+    // Allow cross-plugin ESLint aliases (e.g. react-hooks/rules-of-hooks vs
+    // @eslint-react/rules-of-hooks) to fall through to concept + range dedup,
+    // while keeping unrelated rules on the same line distinct.
+    const nsA = analyzerA === "eslint" ? getEslintPluginNamespace(a.ruleId) : null;
+    const nsB = analyzerB === "eslint" ? getEslintPluginNamespace(b.ruleId) : null;
+    if (!nsA || !nsB || nsA === nsB) {
+      return false;
+    }
+    const crossConceptsA = extractConcepts(a);
+    const crossConceptsB = extractConcepts(b);
+    const sharesCrossPluginConcept = crossConceptsA.some((c) =>
+      crossConceptsB.includes(c)
     );
+    if (!sharesCrossPluginConcept) {
+      return false;
+    }
+    return rangesOverlap(getLineRange(a), getLineRange(b), 0);
   }
 
   // 2. Guard against merging distinct identifiable issue/security concepts.
@@ -347,6 +393,31 @@ export function areDuplicateFindings(a: Finding, b: Finding): boolean {
   return false;
 }
 
+function getEslintPluginNamespace(ruleId: string): string | null {
+  const lower = ruleId.trim().toLowerCase();
+  if (!lower.startsWith("eslint-")) return null;
+  const rest = lower.slice("eslint-".length);
+  const slashIdx = rest.indexOf("/");
+  return slashIdx === -1 ? "core" : rest.slice(0, slashIdx);
+}
+
+const CANONICAL_ESLINT_RULE_PRIORITY: Record<string, number> = {
+  "eslint-react-hooks/rules-of-hooks": 2,
+  "eslint-@eslint-react/rules-of-hooks": 1
+};
+
+function getDeterministicToolPriority(finding: Finding): number {
+  const analyzer = getEffectiveAnalyzer(finding);
+  if (analyzer === "gitleaks") return 4;
+  if (analyzer === "semgrep") return 3;
+  if (finding.ruleId.toUpperCase().startsWith("SEC-")) return 2;
+  if (analyzer === "typescript" || analyzer === "osv-scanner" || analyzer === "npm-audit") {
+    return 2;
+  }
+  if (analyzer === "eslint") return 1;
+  return 0;
+}
+
 function choosePrimary(a: Finding, b: Finding): {
   primary: Finding;
   secondary: Finding;
@@ -355,6 +426,16 @@ function choosePrimary(a: Finding, b: Finding): {
     return a.source === "deterministic"
       ? { primary: a, secondary: b }
       : { primary: b, secondary: a };
+  }
+
+  if (a.source === "deterministic" && b.source === "deterministic") {
+    const toolDiff =
+      getDeterministicToolPriority(a) - getDeterministicToolPriority(b);
+    if (toolDiff !== 0) {
+      return toolDiff > 0
+        ? { primary: a, secondary: b }
+        : { primary: b, secondary: a };
+    }
   }
 
   const sevDiff = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
@@ -374,6 +455,16 @@ function choosePrimary(a: Finding, b: Finding): {
       : -1;
   if (confA !== confB) {
     return confA > confB
+      ? { primary: a, secondary: b }
+      : { primary: b, secondary: a };
+  }
+
+  const rulePriA =
+    CANONICAL_ESLINT_RULE_PRIORITY[a.ruleId.trim().toLowerCase()] ?? 0;
+  const rulePriB =
+    CANONICAL_ESLINT_RULE_PRIORITY[b.ruleId.trim().toLowerCase()] ?? 0;
+  if (rulePriA !== rulePriB) {
+    return rulePriA > rulePriB
       ? { primary: a, secondary: b }
       : { primary: b, secondary: a };
   }
@@ -409,6 +500,10 @@ function mergeFindingPair(a: Finding, b: Finding): Finding {
     merged.description = secondary.description;
   if (!merged.suggestedFix && secondary.suggestedFix)
     merged.suggestedFix = secondary.suggestedFix;
+  if (!merged.suggestedReplacement && secondary.suggestedReplacement)
+    merged.suggestedReplacement = secondary.suggestedReplacement;
+  if (!merged.analyzer && secondary.analyzer)
+    merged.analyzer = secondary.analyzer;
   if (!merged.model && secondary.model) merged.model = secondary.model;
   if (!merged.promptVersion && secondary.promptVersion)
     merged.promptVersion = secondary.promptVersion;

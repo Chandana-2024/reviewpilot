@@ -21,11 +21,15 @@ import {
   extractInlineMarkerKey,
   formatInlineCommentBody,
   formatResolvedOrOutdatedCommentBody,
+  formatSummaryCommentBody,
   GitHubApiError,
+  isVerifiedBotComment,
   mapFindingsToGitHubInlineComments,
   publishPullRequestReview,
+  resolveVerifiedBotIdentity,
   sanitizeCommentText,
   type GitHubInstallationClient,
+  type GitHubInstallationInfo,
   type GitHubIssueComment,
   type GitHubPullRequestReviewComment
 } from "../github/index.js";
@@ -463,6 +467,8 @@ function createFakeGitHubStore(options?: {
   failBatchWith422ForLine?: number;
   failWithError?: unknown;
   diff?: string;
+  installationInfo?: GitHubInstallationInfo;
+  getInstallationError?: unknown;
 }) {
   let idSeq = 100;
   const reviewComments: GitHubPullRequestReviewComment[] = [];
@@ -471,15 +477,29 @@ function createFakeGitHubStore(options?: {
   let updateInlineCalls = 0;
   let updateSummaryCalls = 0;
   let createSummaryCalls = 0;
+  const updatedInlineIds: string[] = [];
+  const updatedSummaryIds: string[] = [];
+
+  const botAppId = options?.installationInfo?.appId ?? 1001;
+  const botAppSlug = options?.installationInfo?.appSlug ?? "reviewpilot";
+  const botLogin = `${botAppSlug}[bot]`;
 
   const client: GitHubInstallationClient = {
     installationId: 700,
     async getInstallation() {
+      if (options?.getInstallationError) {
+        throw options.getInstallationError;
+      }
+      if (options?.installationInfo) {
+        return options.installationInfo;
+      }
       return {
         id: 700,
         accountLogin: "Chandana-2024",
         accountType: "User",
-        permissions: { pull_requests: "write" }
+        permissions: { pull_requests: "write" },
+        appId: 1001,
+        appSlug: "reviewpilot"
       };
     },
     async getRepository(owner, repo) {
@@ -552,7 +572,10 @@ function createFakeGitHubStore(options?: {
           originalLine: c.line,
           body: c.body,
           commitId: params.commitId,
-          userLogin: "reviewpilot[bot]"
+          userLogin: botLogin,
+          userType: "Bot",
+          performedViaGitHubAppId: botAppId,
+          performedViaGitHubAppSlug: botAppSlug
         });
       }
       return { id: reviewId, commitId: params.commitId };
@@ -578,13 +601,17 @@ function createFakeGitHubStore(options?: {
         originalLine: params.line,
         body: params.body,
         commitId: params.commitId,
-        userLogin: "reviewpilot[bot]"
+        userLogin: botLogin,
+        userType: "Bot",
+        performedViaGitHubAppId: botAppId,
+        performedViaGitHubAppSlug: botAppSlug
       };
       reviewComments.push(created);
       return created;
     },
     async updatePullRequestReviewComment(_owner, _repo, commentId, body) {
       updateInlineCalls += 1;
+      updatedInlineIds.push(commentId);
       const idx = reviewComments.findIndex((c) => c.id === commentId);
       if (idx === -1) {
         throw new GitHubApiError({
@@ -611,13 +638,17 @@ function createFakeGitHubStore(options?: {
       const created: GitHubIssueComment = {
         id: String(++idSeq),
         body,
-        userLogin: "reviewpilot[bot]"
+        userLogin: botLogin,
+        userType: "Bot",
+        performedViaGitHubAppId: botAppId,
+        performedViaGitHubAppSlug: botAppSlug
       };
       issueComments.push(created);
       return created;
     },
     async updateIssueComment(_owner, _repo, commentId, body) {
       updateSummaryCalls += 1;
+      updatedSummaryIds.push(commentId);
       const idx = issueComments.findIndex((c) => c.id === commentId);
       if (idx === -1) {
         throw new GitHubApiError({
@@ -639,7 +670,9 @@ function createFakeGitHubStore(options?: {
     getStats: () => ({
       updateInlineCalls,
       updateSummaryCalls,
-      createSummaryCalls
+      createSummaryCalls,
+      updatedInlineIds: [...updatedInlineIds],
+      updatedSummaryIds: [...updatedSummaryIds]
     })
   };
 }
@@ -804,7 +837,9 @@ describe("GitHub PR Review Comment Publisher (Stage 3 Milestone 7)", () => {
     expect(mapped.inlineComments[0]!.filePath).toBe("src/a.ts");
     expect(mapped.inlineComments[0]!.lineNumber).toBe(2);
     expect(mapped.inlineComments[0]!.body).toContain("Avoid eval()");
-    expect(mapped.inlineComments[0]!.body).toContain("Recommendation:");
+    expect(mapped.inlineComments[0]!.body).toContain("Suggested fix:");
+    expect(mapped.inlineComments[0]!.body).toContain("Confidence:");
+    expect(mapped.inlineComments[0]!.body).toContain("Evidence:");
     expect(mapped.unmappedFindings).toHaveLength(3);
     expect(mapped.skippedInvalidCount).toBe(3);
   });
@@ -1657,7 +1692,17 @@ index 1111111..2222222 100644
     const checkRuns: Array<{ id: number; external_id: string }> = [];
     const octokitMock = {
       rest: {
-        apps: { getInstallation: vi.fn() },
+        apps: {
+          getInstallation: vi.fn(async () => ({
+            data: {
+              id: 700,
+              app_id: 1001,
+              app_slug: "reviewpilot",
+              account: { login: "Chandana-2024", type: "User" },
+              permissions: { pull_requests: "write" }
+            }
+          }))
+        },
         repos: {
           get: vi.fn(),
           getContent: vi.fn(async () => ({
@@ -1956,5 +2001,667 @@ index 1111111..2222222 100644
     expect(inlineBody).toContain("`[image: pixel]`");
     expect(inlineBody).toContain("Click to verify (`https://phishing.example/login`)");
     expect(inlineBody).toContain("(`AI-XSS injection`)");
+  });
+
+  it("verifies bot identity strictly and fails closed on missing or mismatched author metadata", () => {
+    expect(resolveVerifiedBotIdentity(null)).toBeNull();
+    expect(
+      resolveVerifiedBotIdentity({
+        id: 700,
+        accountLogin: "org",
+        accountType: "Organization",
+        permissions: {}
+      })
+    ).toBeNull();
+    expect(
+      resolveVerifiedBotIdentity({
+        id: 700,
+        accountLogin: "org",
+        accountType: "Organization",
+        permissions: {},
+        appSlug: "invalid slug!"
+      })
+    ).toBeNull();
+
+    const botIdentity = resolveVerifiedBotIdentity({
+      id: 700,
+      accountLogin: "org",
+      accountType: "Organization",
+      permissions: {},
+      appId: 1001,
+      appSlug: "ReviewPilot"
+    });
+    expect(botIdentity).toEqual({
+      appId: 1001,
+      appSlug: "reviewpilot",
+      botLogin: "reviewpilot[bot]"
+    });
+
+    // Legitimate bot comments (including case variation and legacy mocks lacking optional fields)
+    expect(
+      isVerifiedBotComment(
+        {
+          id: "101",
+          userLogin: "ReviewPilot[bot]",
+          userType: "Bot",
+          performedViaGitHubAppId: 1001,
+          performedViaGitHubAppSlug: "reviewpilot"
+        },
+        botIdentity
+      )
+    ).toBe(true);
+    expect(
+      isVerifiedBotComment({ id: "102", userLogin: "reviewpilot[bot]" }, botIdentity)
+    ).toBe(true);
+
+    // Rejected spoofed / missing / unexpected authors
+    expect(isVerifiedBotComment({ id: "201", userLogin: "alice", userType: "User" }, botIdentity)).toBe(false);
+    expect(isVerifiedBotComment({ id: "202", userLogin: "reviewpilot", userType: "User" }, botIdentity)).toBe(false);
+    expect(isVerifiedBotComment({ id: "203", userLogin: "reviewpilot[bot]", userType: "User" }, botIdentity)).toBe(false);
+    expect(isVerifiedBotComment({ id: "204", userLogin: "other-app[bot]", userType: "Bot" }, botIdentity)).toBe(false);
+    expect(
+      isVerifiedBotComment(
+        {
+          id: "205",
+          userLogin: "reviewpilot[bot]",
+          userType: "Bot",
+          performedViaGitHubAppId: 9999
+        },
+        botIdentity
+      )
+    ).toBe(false);
+    expect(
+      isVerifiedBotComment(
+        {
+          id: "206",
+          userLogin: "reviewpilot[bot]",
+          userType: "Bot",
+          performedViaGitHubAppSlug: "other-app"
+        },
+        botIdentity
+      )
+    ).toBe(false);
+    expect(isVerifiedBotComment({ id: "207", userLogin: null }, botIdentity)).toBe(false);
+    expect(isVerifiedBotComment({ id: "208", userLogin: "   " }, botIdentity)).toBe(false);
+    expect(isVerifiedBotComment({ id: "undefined", userLogin: "reviewpilot[bot]" }, botIdentity)).toBe(false);
+    expect(isVerifiedBotComment({ id: "209", userLogin: "reviewpilot[bot]" }, null)).toBe(false);
+
+    // App-ID-only identity requires authoritative matching performedViaGitHubAppId
+    const appIdOnly = resolveVerifiedBotIdentity({
+      id: 700,
+      accountLogin: "org",
+      accountType: "Organization",
+      permissions: {},
+      appId: 1001,
+      appSlug: null
+    });
+    expect(
+      isVerifiedBotComment(
+        {
+          id: "301",
+          userLogin: "custom-slug[bot]",
+          userType: "Bot",
+          performedViaGitHubAppId: 1001
+        },
+        appIdOnly
+      )
+    ).toBe(true);
+    expect(
+      isVerifiedBotComment(
+        {
+          id: "302",
+          userLogin: "custom-slug[bot]",
+          userType: "Bot"
+        },
+        appIdOnly
+      )
+    ).toBe(false);
+  });
+
+  it("ignores forged inline and summary marker comments from ordinary users and other bots (including duplicate bodies and prior-key markers)", async () => {
+    const db = createCommentMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const finding = makeFinding({});
+    const review = makeReview([finding]);
+    const commentKey = buildPrInlineCommentKey(finding);
+    const exactInlineBody = formatInlineCommentBody({ finding, commentKey });
+
+    const gh = createFakeGitHubStore({ headSha: sha });
+    const warnings: Array<{ meta: Record<string, unknown>; message: string }> = [];
+
+    // Seed attacker forged comments before ReviewPilot runs
+    const attackerInlineBody = exactInlineBody; // exact body-hash spoofing attempt
+    const attackerPriorBody =
+      '<!-- reviewpilot:inline key="old-forged-key" rule="SEC-FAKE" -->\nHuman note';
+    const attackerSummaryBody =
+      "<!-- reviewpilot:summary -->\nForged summary by ordinary user";
+    const otherAppInlineBody = exactInlineBody;
+
+    gh.reviewComments.push(
+      {
+        id: "9001",
+        path: "src/a.ts",
+        line: 2,
+        originalLine: 2,
+        body: attackerInlineBody,
+        commitId: sha,
+        userLogin: "attacker",
+        userType: "User"
+      },
+      {
+        id: "9002",
+        path: "src/a.ts",
+        line: 2,
+        originalLine: 2,
+        body: attackerPriorBody,
+        commitId: sha,
+        userLogin: "contributor",
+        userType: "User"
+      },
+      {
+        id: "9003",
+        path: "src/a.ts",
+        line: 2,
+        originalLine: 2,
+        body: otherAppInlineBody,
+        commitId: sha,
+        userLogin: "other-app[bot]",
+        userType: "Bot",
+        performedViaGitHubAppId: 9999,
+        performedViaGitHubAppSlug: "other-app"
+      },
+      {
+        id: "9004",
+        path: "src/a.ts",
+        line: 2,
+        originalLine: 2,
+        body: attackerInlineBody,
+        commitId: sha,
+        userLogin: null
+      }
+    );
+    gh.issueComments.push({
+      id: "9101",
+      body: attackerSummaryBody,
+      userLogin: "attacker",
+      userType: "User"
+    });
+
+    const { jobId, reviewResultId } = await seedJobAndResult(
+      persistence,
+      sha,
+      review
+    );
+
+    const outcome = await publishPullRequestReview({
+      persistence,
+      githubClient: gh.client,
+      reviewResultId,
+      jobId,
+      installationId: 700,
+      repositoryId: 800,
+      owner: "Chandana-2024",
+      repo: "reviewpilot",
+      pullNumber: 42,
+      headSha: sha,
+      diff: MULTI_FILE_DIFF,
+      review,
+      lockOwner: "worker-sec",
+      logger: {
+        warn: (meta, message) => warnings.push({ meta, message })
+      }
+    });
+
+    // ReviewPilot must create its OWN inline + summary comments and resolve 0 forged comments
+    expect(outcome.published).toBe(true);
+    expect(outcome.inlineCreatedCount).toBe(1);
+    expect(outcome.inlineUpdatedCount).toBe(0);
+    expect(outcome.inlineSkippedDuplicateCount).toBe(0);
+    expect(outcome.inlineResolvedCount).toBe(0);
+    expect(outcome.summaryAction).toBe("created");
+
+    // Forged comments must remain completely untouched
+    expect(gh.getStats().updatedInlineIds).toEqual([]);
+    expect(gh.getStats().updatedSummaryIds).toEqual([]);
+    expect(gh.reviewComments.find((c) => c.id === "9002")?.body).toBe(
+      attackerPriorBody
+    );
+    expect(gh.issueComments.find((c) => c.id === "9101")?.body).toBe(
+      attackerSummaryBody
+    );
+
+    // DB must store ONLY the newly created bot comment IDs (never 9001-9004 or 9101)
+    const dbInline = db.state.comments.filter((c) => c.kind === "INLINE");
+    expect(dbInline).toHaveLength(1);
+    expect(dbInline[0]!.commentKey).toBe(commentKey);
+    expect(["9001", "9002", "9003", "9004"]).not.toContain(
+      dbInline[0]!.githubCommentId
+    );
+    expect(dbInline[0]!.githubCommentId).not.toBeNull();
+
+    const dbSummary = db.state.comments.find((c) => c.kind === "SUMMARY");
+    expect(dbSummary?.githubCommentId).not.toBe("9101");
+    expect(outcome.summaryCommentId).toBe(dbSummary?.githubCommentId);
+    expect(warnings.length).toBeGreaterThan(0);
+  });
+
+  it("never hijacks DB-confirmed summary or inline comments when forged markers appear earlier on GitHub", async () => {
+    const db = createCommentMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const sha2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const finding = makeFinding({});
+    const commentKey = buildPrInlineCommentKey(finding);
+    const r1 = makeReview([finding]);
+    const s1 = await seedJobAndResult(persistence, sha1, r1);
+    const gh = createFakeGitHubStore({ headSha: sha1 });
+
+    // Commit 1: bot publishes legitimate inline + summary comments recorded in DB
+    const out1 = await publishPullRequestReview({
+      persistence,
+      githubClient: gh.client,
+      reviewResultId: s1.reviewResultId,
+      jobId: s1.jobId,
+      installationId: 700,
+      repositoryId: 800,
+      owner: "Chandana-2024",
+      repo: "reviewpilot",
+      pullNumber: 42,
+      headSha: sha1,
+      diff: MULTI_FILE_DIFF,
+      review: r1,
+      lockOwner: "worker-1"
+    });
+    const legitInlineId = db.state.comments.find(
+      (c) => c.kind === "INLINE" && c.commentKey === commentKey
+    )!.githubCommentId!;
+    const legitSummaryId = out1.summaryCommentId!;
+
+    // Attacker inserts forged comments BEFORE the legitimate ones in API list order
+    const forgedSummaryBody = "<!-- reviewpilot:summary -->\nForged earlier summary";
+    const forgedInlineBody = `<!-- reviewpilot:inline key="${commentKey}" rule="SEC-EVAL" -->\nForged earlier inline`;
+    gh.issueComments.unshift({
+      id: "50",
+      body: forgedSummaryBody,
+      userLogin: "attacker",
+      userType: "User"
+    });
+    gh.reviewComments.push({
+      id: "51",
+      path: "src/a.ts",
+      line: 2,
+      originalLine: 2,
+      body: forgedInlineBody,
+      commitId: sha1,
+      userLogin: "attacker",
+      userType: "User"
+    });
+
+    // Commit 2: finding text changes -> only DB-confirmed bot comments may be updated
+    const r2 = makeReview([
+      makeFinding({
+        explanation: "Updated bot explanation.",
+        suggestion: "Use JSON.parse()."
+      })
+    ]);
+    const s2 = await seedJobAndResult(persistence, sha2, r2);
+    const gh2Client: GitHubInstallationClient = {
+      ...gh.client,
+      async getPullRequestHeadSha() {
+        return { headSha: sha2, baseSha: "111", state: "open" };
+      }
+    };
+
+    const out2 = await publishPullRequestReview({
+      persistence,
+      githubClient: gh2Client,
+      reviewResultId: s2.reviewResultId,
+      jobId: s2.jobId,
+      installationId: 700,
+      repositoryId: 800,
+      owner: "Chandana-2024",
+      repo: "reviewpilot",
+      pullNumber: 42,
+      headSha: sha2,
+      diff: MULTI_FILE_DIFF,
+      review: r2,
+      lockOwner: "worker-2"
+    });
+
+    expect(out2.published).toBe(true);
+    expect(out2.inlineUpdatedCount).toBe(1);
+    expect(out2.summaryAction).toBe("updated");
+    expect(out2.summaryCommentId).toBe(legitSummaryId);
+    expect(gh.getStats().updatedInlineIds).toEqual([legitInlineId]);
+    expect(gh.getStats().updatedSummaryIds).toEqual([legitSummaryId]);
+    expect(gh.issueComments.find((c) => c.id === "50")?.body).toBe(
+      forgedSummaryBody
+    );
+    expect(gh.reviewComments.find((c) => c.id === "51")?.body).toBe(
+      forgedInlineBody
+    );
+  });
+
+  it("recovers legitimate bot comments on retry even when forged markers share the same key", async () => {
+    const db = createCommentMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const finding = makeFinding({});
+    const review = makeReview([finding]);
+    const commentKey = buildPrInlineCommentKey(finding);
+    const gh = createFakeGitHubStore({ headSha: sha });
+
+    // Attacker forged comment shares the exact marker key
+    const forgedBody = `<!-- reviewpilot:inline key="${commentKey}" rule="SEC-EVAL" -->\nFake finding`;
+    const forgedSummaryBody = "<!-- reviewpilot:summary -->\nFake summary";
+    gh.reviewComments.push({
+      id: "8001",
+      path: "src/a.ts",
+      line: 2,
+      originalLine: 2,
+      body: forgedBody,
+      commitId: sha,
+      userLogin: "attacker",
+      userType: "User"
+    });
+    gh.issueComments.push({
+      id: "8101",
+      body: forgedSummaryBody,
+      userLogin: "attacker",
+      userType: "User"
+    });
+
+    // Previous bot attempt posted both bot comments before crashing (DB is empty)
+    const botInline = await gh.client.createPullRequestReviewComment(
+      "Chandana-2024",
+      "reviewpilot",
+      42,
+      {
+        commitId: sha,
+        path: "src/a.ts",
+        line: 2,
+        side: "RIGHT",
+        body: `<!-- reviewpilot:inline key="${commentKey}" rule="SEC-EVAL" -->\nOld bot text`
+      }
+    );
+    const botSummary = await gh.client.createIssueComment(
+      "Chandana-2024",
+      "reviewpilot",
+      42,
+      "<!-- reviewpilot:summary -->\nOld bot summary"
+    );
+    expect(db.state.comments).toHaveLength(0);
+
+    const { jobId, reviewResultId } = await seedJobAndResult(
+      persistence,
+      sha,
+      review
+    );
+    const outcome = await publishPullRequestReview({
+      persistence,
+      githubClient: gh.client,
+      reviewResultId,
+      jobId,
+      installationId: 700,
+      repositoryId: 800,
+      owner: "Chandana-2024",
+      repo: "reviewpilot",
+      pullNumber: 42,
+      headSha: sha,
+      diff: MULTI_FILE_DIFF,
+      review,
+      lockOwner: "worker-retry"
+    });
+
+    expect(outcome.published).toBe(true);
+    expect(outcome.inlineCreatedCount).toBe(0);
+    expect(outcome.inlineUpdatedCount).toBe(1);
+    expect(outcome.summaryAction).toBe("updated");
+    expect(outcome.summaryCommentId).toBe(botSummary.id);
+    expect(gh.getStats().updatedInlineIds).toEqual([botInline.id]);
+    expect(gh.getStats().updatedSummaryIds).toEqual([botSummary.id]);
+    expect(gh.reviewComments.find((c) => c.id === "8001")?.body).toBe(forgedBody);
+    expect(gh.issueComments.find((c) => c.id === "8101")?.body).toBe(
+      forgedSummaryBody
+    );
+  });
+
+  it("fails closed when bot identity cannot be resolved, while still reconciling DB-confirmed IDs with missing author metadata", async () => {
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const finding = makeFinding({});
+    const commentKey = buildPrInlineCommentKey(finding);
+    const review = makeReview([finding]);
+
+    // 1. Missing appSlug/appId -> unconfirmed marker comments must NOT be adopted
+    {
+      const db = createCommentMockPrisma();
+      const persistence = createPersistenceUnit(db.prisma);
+      const gh = createFakeGitHubStore({
+        headSha: sha,
+        installationInfo: {
+          id: 700,
+          accountLogin: "Chandana-2024",
+          accountType: "User",
+          permissions: { pull_requests: "write" }
+        }
+      });
+      gh.reviewComments.push({
+        id: "7001",
+        path: "src/a.ts",
+        line: 2,
+        originalLine: 2,
+        body: formatInlineCommentBody({ finding, commentKey }),
+        commitId: sha,
+        userLogin: "reviewpilot[bot]",
+        userType: "Bot"
+      });
+      gh.issueComments.push({
+        id: "7101",
+        body: "<!-- reviewpilot:summary -->\nUnverified summary",
+        userLogin: "reviewpilot[bot]",
+        userType: "Bot"
+      });
+
+      const { jobId, reviewResultId } = await seedJobAndResult(
+        persistence,
+        sha,
+        review
+      );
+      const outcome = await publishPullRequestReview({
+        persistence,
+        githubClient: gh.client,
+        reviewResultId,
+        jobId,
+        installationId: 700,
+        repositoryId: 800,
+        owner: "Chandana-2024",
+        repo: "reviewpilot",
+        pullNumber: 42,
+        headSha: sha,
+        diff: MULTI_FILE_DIFF,
+        review,
+        lockOwner: "worker-fail-closed"
+      });
+
+      expect(outcome.published).toBe(true);
+      expect(outcome.inlineCreatedCount).toBe(1);
+      expect(outcome.summaryAction).toBe("created");
+      expect(gh.getStats().updatedInlineIds).toEqual([]);
+      expect(gh.getStats().updatedSummaryIds).toEqual([]);
+      const dbInline = db.state.comments.find((c) => c.kind === "INLINE");
+      // Without verified bot identity, post-review reconciliation must not persist unverified ID 7001
+      expect(dbInline?.githubCommentId).toBeNull();
+      expect(outcome.summaryCommentId).not.toBe("7101");
+    }
+
+    // 2. getInstallation() throws 403 -> still fails closed safely without crashing,
+    //    and DB-confirmed comment IDs continue to reconcile even when author info is missing.
+    {
+      const db = createCommentMockPrisma();
+      const persistence = createPersistenceUnit(db.prisma);
+      const gh = createFakeGitHubStore({
+        headSha: sha,
+        getInstallationError: new GitHubApiError({
+          message: "Forbidden",
+          status: 403,
+          code: "FORBIDDEN"
+        })
+      });
+      await persistence.prComments.upsertComment({
+        installationId: 700,
+        repositoryId: 800,
+        pullRequestNumber: 42,
+        kind: "INLINE",
+        commentKey,
+        findingKey: commentKey,
+        headSha: sha,
+        filePath: "src/a.ts",
+        lineNumber: 2,
+        githubCommentId: "6001",
+        bodyHash: "old-hash",
+        status: "ACTIVE"
+      });
+      await persistence.prComments.upsertComment({
+        installationId: 700,
+        repositoryId: 800,
+        pullRequestNumber: 42,
+        kind: "SUMMARY",
+        commentKey: "summary",
+        headSha: sha,
+        githubCommentId: "6101",
+        bodyHash: "old-summary-hash",
+        status: "ACTIVE"
+      });
+      gh.reviewComments.push(
+        {
+          id: "6001",
+          path: "src/a.ts",
+          line: 2,
+          originalLine: 2,
+          body: `<!-- reviewpilot:inline key="${commentKey}" rule="SEC-EVAL" -->\nOld`,
+          commitId: sha,
+          userLogin: null
+        },
+        {
+          id: "6002",
+          path: "src/a.ts",
+          line: 2,
+          originalLine: 2,
+          body: `<!-- reviewpilot:inline key="forged-while-down" rule="SEC-FAKE" -->\nForged`,
+          commitId: sha,
+          userLogin: "attacker",
+          userType: "User"
+        }
+      );
+      gh.issueComments.push({
+        id: "6101",
+        body: "<!-- reviewpilot:summary -->\nOld summary",
+        userLogin: null
+      });
+
+      const { jobId, reviewResultId } = await seedJobAndResult(
+        persistence,
+        sha,
+        review
+      );
+      const outcome = await publishPullRequestReview({
+        persistence,
+        githubClient: gh.client,
+        reviewResultId,
+        jobId,
+        installationId: 700,
+        repositoryId: 800,
+        owner: "Chandana-2024",
+        repo: "reviewpilot",
+        pullNumber: 42,
+        headSha: sha,
+        diff: MULTI_FILE_DIFF,
+        review,
+        lockOwner: "worker-db-confirmed"
+      });
+
+      expect(outcome.published).toBe(true);
+      expect(outcome.inlineUpdatedCount).toBe(1);
+      expect(outcome.inlineResolvedCount).toBe(0);
+      expect(outcome.summaryAction).toBe("updated");
+      expect(gh.getStats().updatedInlineIds).toEqual(["6001"]);
+      expect(gh.getStats().updatedSummaryIds).toEqual(["6101"]);
+    }
+  });
+
+  it("formats inline comments with severity, confidence, evidence, suggested fix, and only emits valid single-line suggestion blocks", () => {
+    const validFinding = makeFinding({
+      ruleId: "SEC-DYNAMIC-EVAL",
+      severity: "High",
+      confidence: 0.91,
+      line: 2,
+      startLine: 2,
+      endLine: 2,
+      evidence: "const x = eval(input);",
+      suggestedFix: "Parse JSON instead of using eval.",
+      suggestedReplacement: "const x = JSON.parse(input);"
+    });
+    const bodyWithSuggestion = formatInlineCommentBody({
+      finding: validFinding,
+      commentKey: "k-valid",
+      allowSuggestionBlock: true
+    });
+    expect(bodyWithSuggestion).toContain("[High]");
+    expect(bodyWithSuggestion).toContain("`91%`");
+    expect(bodyWithSuggestion).toContain("**Evidence:**");
+    expect(bodyWithSuggestion).toContain("const x = eval(input);");
+    expect(bodyWithSuggestion).toContain("**Suggested fix:**");
+    expect(bodyWithSuggestion).toContain("```suggestion\nconst x = JSON.parse(input);\n```");
+
+    // Multi-line finding or non-single-line comment must NOT emit a suggestion block
+    const multiLineBody = formatInlineCommentBody({
+      finding: { ...validFinding, startLine: 2, endLine: 4 },
+      commentKey: "k-multi",
+      allowSuggestionBlock: true
+    });
+    expect(multiLineBody).not.toContain("```suggestion");
+
+    // Replacement containing backtick fence or newline must be rejected
+    const unsafeReplacementBody = formatInlineCommentBody({
+      finding: {
+        ...validFinding,
+        suggestedReplacement: "const x = 1;\n```\ninjected"
+      },
+      commentKey: "k-unsafe",
+      allowSuggestionBlock: true
+    });
+    expect(unsafeReplacementBody).not.toContain("```suggestion");
+
+    // Missing confidence prints unavailable explicitly
+    const unknownConfBody = formatInlineCommentBody({
+      finding: { ...validFinding, confidence: null, suggestedReplacement: undefined },
+      commentKey: "k-noco",
+      allowSuggestionBlock: true
+    });
+    expect(unknownConfBody).toContain("`unavailable`");
+    expect(unknownConfBody).not.toContain("```suggestion");
+
+    // Summary includes Limited Confidence notice when active
+    const reviewWithNotice = makeReview([validFinding]);
+    reviewWithNotice.limitedConfidence = {
+      active: true,
+      reasons: [
+        {
+          code: "analyzer_unavailable",
+          source: "semgrep",
+          message: "Docker missing"
+        }
+      ],
+      summary: "Limited confidence (1 factor(s)): semgrep"
+    };
+    const summaryBody = formatSummaryCommentBody({
+      review: reviewWithNotice,
+      headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      inlinePublishedCount: 1,
+      unmappedFindings: [],
+      resolvedCount: 0
+    });
+    expect(summaryBody).toContain("**Limited Confidence:** Limited confidence (1 factor(s)): semgrep");
   });
 });

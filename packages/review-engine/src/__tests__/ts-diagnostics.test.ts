@@ -80,4 +80,57 @@ describe("isolated TypeScript project diagnostics", () => {
       result.findings.some((f) => f.ruleId === "TS-SYNTAX")
     ).toBe(false);
   });
+
+  it("reports true errorCount beyond maxDiagnostics and sets fullTypeCheck accurately", { timeout: 15000 }, () => {
+    const capped = runTypeScriptDiagnostics({
+      files: {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { strict: true, target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext" }
+        }),
+        "src/many.ts": [
+          "export const a: number = 'x';",
+          "export const b: number = 'y';",
+          "export const c: number = 'z';"
+        ].join("\n")
+      },
+      config: { maxDiagnostics: 1 }
+    });
+    expect(capped.status).toBe("completed");
+    expect(capped.findings).toHaveLength(1);
+    expect(capped.errorCount).toBe(3);
+    expect(capped.cappedDiagnosticsCount).toBe(2);
+    expect(capped.diagnosticsTruncated).toBe(true);
+    expect(capped.fullTypeCheck).toBe(false);
+    expect(capped.incompleteReasons).toContain("diagnostics-capped");
+
+    const missingCfg = runTypeScriptDiagnostics({
+      files: { "src/ok.ts": "export const ok = 1;" }
+    });
+    expect(missingCfg.fullTypeCheck).toBe(false);
+    expect(missingCfg.incompleteReasons).toContain("tsconfig-missing");
+
+    const externalSkipped = runTypeScriptDiagnostics({
+      files: {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { strict: true, target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext" }
+        }),
+        "src/ext.ts": 'import foo from "some-missing-pkg";\nexport const x = foo;'
+      }
+    });
+    expect(externalSkipped.skippedExternalModuleCount).toBeGreaterThanOrEqual(1);
+    expect(externalSkipped.fullTypeCheck).toBe(false);
+    expect(externalSkipped.incompleteReasons).toContain("external-modules-skipped");
+
+    const cleanFull = runTypeScriptDiagnostics({
+      files: {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { strict: true, target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext" }
+        }),
+        "src/clean.ts": "export const ok: number = 42;"
+      }
+    });
+    expect(cleanFull.fullTypeCheck).toBe(true);
+    expect(cleanFull.incompleteReasons).toEqual([]);
+    expect(cleanFull.errorCount).toBe(0);
+  });
 });

@@ -172,4 +172,68 @@ describe("unified repository PR diff review pipeline", () => {
     );
     expect(JSON.stringify(result)).not.toContain("gsk_secret123456");
   });
+
+  it("forwards npm-shrinkwrap.json and nested workspace lockfiles to dependency scanners while excluding ignored directories and isolating thrown scanner errors", async () => {
+    const osvWithNestedVuln: CommandRunner = vi.fn(async () => ({
+      exitCode: 1,
+      stdout: JSON.stringify({
+        results: [
+          {
+            source: { path: "apps/api/pnpm-lock.yaml" },
+            packages: [
+              {
+                package: { name: "ws", version: "7.0.0" },
+                vulnerabilities: [
+                  {
+                    id: "GHSA-3h5v-q93c-6h6q",
+                    summary: "DoS in ws",
+                    database_specific: { severity: "HIGH" }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }),
+      stderr: "",
+      timedOut: false,
+      notFound: false
+    }));
+
+    const crashingSemgrep: CommandRunner = vi.fn(async () => {
+      throw new Error("unexpected crash gsk_secret_token");
+    });
+
+    const result = await reviewRepositoryDiff({
+      diff,
+      files: {
+        ...files,
+        "npm-shrinkwrap.json": JSON.stringify({ lockfileVersion: 3 }),
+        "apps/api/pnpm-lock.yaml": "lockfileVersion: '9.0'",
+        "node_modules/nested/package-lock.json": JSON.stringify({
+          lockfileVersion: 3
+        })
+      },
+      config: {
+        analyzers: {
+          semgrep: { enabled: true, runner: crashingSemgrep },
+          osvScanner: { enabled: true, runner: osvWithNestedVuln }
+        }
+      }
+    });
+
+    const semgrepStatus = result.analyzerStatuses.find(
+      (a) => a.analyzer === "semgrep"
+    );
+    const osvStatus = result.analyzerStatuses.find(
+      (a) => a.analyzer === "osv-scanner"
+    );
+    expect(semgrepStatus?.status).toBe("error");
+    expect(semgrepStatus?.reason).not.toContain("gsk_secret_token");
+    expect(osvStatus?.status).toBe("completed");
+    expect(osvStatus?.findingCount).toBe(1);
+    expect(
+      result.findings.some((f) => f.filePath === "apps/api/pnpm-lock.yaml")
+    ).toBe(true);
+  });
 });

@@ -6,6 +6,10 @@ import {
   type PrismaClientLike
 } from "./client.js";
 import {
+  createFindingFeedbackRepository,
+  type FindingFeedbackRepository
+} from "./finding-feedback-repository.js";
+import {
   createInstallationRepository,
   type InstallationRepository
 } from "./installation-repository.js";
@@ -18,6 +22,10 @@ import {
   type PrCommentRepository
 } from "./pr-comment-repository.js";
 import {
+  createRepositorySettingsRepository,
+  type RepositorySettingsRepository
+} from "./repository-settings-repository.js";
+import {
   createReviewJobRepository,
   type ReviewJobRepository
 } from "./review-job-repository.js";
@@ -25,6 +33,10 @@ import {
   createReviewResultRepository,
   type ReviewResultRepository
 } from "./review-result-repository.js";
+import {
+  createReviewUsageRepository,
+  type ReviewUsageRepository
+} from "./review-usage-repository.js";
 import {
   DatabaseUnavailableError,
   isReviewJobNewerThan,
@@ -51,6 +63,9 @@ export interface PersistenceUnit {
   readonly webhookDeliveries: WebhookDeliveryRepository;
   readonly reviewJobs: ReviewJobRepository;
   readonly reviewResults: ReviewResultRepository;
+  readonly findingFeedback: FindingFeedbackRepository;
+  readonly repositorySettings: RepositorySettingsRepository;
+  readonly reviewUsage: ReviewUsageRepository;
   readonly prComments: PrCommentRepository;
   readonly outbox: OutboxRepository;
   recordWebhookDeliveryWithOutbox(
@@ -81,6 +96,9 @@ export function createPersistenceUnit(
   const webhookDeliveries = createWebhookDeliveryRepository(prisma);
   const reviewJobs = createReviewJobRepository(prisma);
   const reviewResults = createReviewResultRepository(prisma);
+  const findingFeedback = createFindingFeedbackRepository(prisma);
+  const repositorySettings = createRepositorySettingsRepository(prisma);
+  const reviewUsage = createReviewUsageRepository(prisma);
   const prComments = createPrCommentRepository(prisma);
   const outbox = createOutboxRepository(prisma);
 
@@ -89,6 +107,9 @@ export function createPersistenceUnit(
     webhookDeliveries,
     reviewJobs,
     reviewResults,
+    findingFeedback,
+    repositorySettings,
+    reviewUsage,
     prComments,
     outbox,
 

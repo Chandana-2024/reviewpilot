@@ -1,18 +1,24 @@
 import {
+  assessLimitedConfidence,
   calculateCodeStrength,
   calculatePrRisk,
   reviewRepositoryDiff,
   type Finding,
   type PrRiskLevel,
   type RepositoryReviewDependencies,
-  type RepositoryReviewResult
+  type RepositoryReviewResult,
+  type Severity,
+  type VerificationStatus
 } from "@review-bot/review-engine";
-import type {
-  InstallationStatus,
-  PersistenceUnit,
-  ReviewFindingRecord,
-  ReviewResultRecord
+import {
+  calculateEstimatedCostUsd,
+  loadLlmPricingFromEnv,
+  type InstallationStatus,
+  type PersistenceUnit,
+  type ReviewFindingRecord,
+  type ReviewResultRecord
 } from "../db/index.js";
+import type { LlmUsageEvent } from "../llm/index.js";
 import {
   publishPullRequestReview,
   type GitHubInstallationClient
@@ -33,9 +39,13 @@ import { loadPrSnapshot } from "./pr-snapshot-loader.js";
 import {
   classifyWorkerError,
   TransientJobError,
+  validateWorkerAnalyzersConfig,
   type AiFileReviewer,
+  type WorkerAnalyzersConfig,
   type WorkerLogger,
-  type WorkerReviewOptions
+  type WorkerReviewOptions,
+  type WorkerScannerName,
+  type WorkerScannerStatus
 } from "./worker-types.js";
 
 export interface GitHubClientFactoryLike {
@@ -60,6 +70,9 @@ function buildEmptyDiffReviewResult(
 ): RepositoryReviewResult {
   const riskAssessment = calculatePrRisk([]);
   const codeStrength = calculateCodeStrength([]);
+  const limitedConfidence = assessLimitedConfidence({
+    unmeasuredDimensions: codeStrength.unmeasuredDimensions
+  });
   return {
     repositoryId: `${payload.repositoryOwner}/${payload.repositoryName}`,
     pullRequestId: payload.pullRequestNumber,
@@ -82,6 +95,7 @@ function buildEmptyDiffReviewResult(
     prRisk: riskAssessment.level,
     riskAssessment,
     codeStrength,
+    limitedConfidence,
     findingStats: {
       totalCount: 0,
       presentedCount: 0,
@@ -103,37 +117,158 @@ function mapInstallationActionToStatus(action: string): InstallationStatus {
   return "ACTIVE";
 }
 
+function mapDbVerificationStatus(
+  status: ReviewFindingRecord["verificationStatus"]
+): VerificationStatus | undefined {
+  switch (status) {
+    case "VERIFIED":
+      return "verified";
+    case "REJECTED":
+      return "rejected";
+    case "UNCERTAIN":
+      return "uncertain";
+    case "UNAVAILABLE":
+      return "unavailable";
+    default:
+      return undefined;
+  }
+}
+
+function mapDbFeedbackState(
+  state: ReviewFindingRecord["feedbackState"]
+): Finding["feedbackState"] | undefined {
+  switch (state) {
+    case "ACCEPTED":
+      return "accepted";
+    case "DISMISSED":
+      return "dismissed";
+    case "FALSE_POSITIVE":
+      return "false_positive";
+    case "RESOLVED":
+      return "resolved";
+    case "PENDING":
+      return "pending";
+    default:
+      return undefined;
+  }
+}
+
+const SEVERITY_RANK: Record<Severity, number> = {
+  Critical: 5,
+  High: 4,
+  Medium: 3,
+  Low: 2,
+  Info: 1
+};
+
+function createUsageAccumulator() {
+  let llmProvider: string | null = null;
+  let llmDetectorModel: string | null = null;
+  let llmVerifierModel: string | null = null;
+  let inputTokens: number | null = null;
+  let outputTokens: number | null = null;
+  let totalTokens: number | null = null;
+
+  return {
+    record(event: LlmUsageEvent): void {
+      if (!llmProvider) llmProvider = event.provider;
+      if (event.role === "detector" && !llmDetectorModel) {
+        llmDetectorModel = event.model;
+      }
+      if (event.role === "verifier" && !llmVerifierModel) {
+        llmVerifierModel = event.model;
+      }
+      if (event.cached || !event.usage) return;
+      if (typeof event.usage.promptTokens === "number") {
+        inputTokens = (inputTokens ?? 0) + event.usage.promptTokens;
+      }
+      if (typeof event.usage.completionTokens === "number") {
+        outputTokens = (outputTokens ?? 0) + event.usage.completionTokens;
+      }
+      if (typeof event.usage.totalTokens === "number") {
+        totalTokens = (totalTokens ?? 0) + event.usage.totalTokens;
+      } else if (
+        typeof event.usage.promptTokens === "number" &&
+        typeof event.usage.completionTokens === "number"
+      ) {
+        totalTokens =
+          (totalTokens ?? 0) +
+          event.usage.promptTokens +
+          event.usage.completionTokens;
+      }
+    },
+    snapshot(reviewDurationMs: number) {
+      const pricing = loadLlmPricingFromEnv();
+      const estimatedCostUsd = calculateEstimatedCostUsd(
+        inputTokens,
+        outputTokens,
+        pricing
+      );
+      return {
+        llmProvider,
+        llmDetectorModel,
+        llmVerifierModel,
+        inputTokens,
+        outputTokens,
+        totalTokens,
+        estimatedCostUsd,
+        reviewDurationMs: Math.max(0, Math.round(reviewDurationMs))
+      };
+    }
+  };
+}
+
 function buildReviewResultFromPersisted(
   payload: PrReviewJobPayload,
   result: ReviewResultRecord,
   findings: readonly ReviewFindingRecord[],
   maxComments = 25
 ): RepositoryReviewResult {
-  const mappedFindings: Finding[] = findings.map((f) => ({
-    id: f.findingKey,
-    repositoryId: `${payload.repositoryOwner}/${payload.repositoryName}`,
-    pullRequestId: payload.pullRequestNumber,
-    filePath: f.filePath,
-    ruleId: f.ruleId,
-    title: f.title,
-    severity: f.severity as Finding["severity"],
-    confidence: f.confidence,
-    line: f.lineNumber,
-    column: 1,
-    evidence: f.title,
-    explanation: f.description,
-    description: f.description,
-    suggestion: f.recommendation,
-    suggestedFix: f.recommendation,
-    source: (f.source === "ai" ? "ai" : "deterministic") as Finding["source"],
-    ...(f.category ? { category: f.category } : {}),
-    ...(f.analyzer ? { analyzer: f.analyzer } : {}),
-    inlineCommentLine: f.lineNumber
-  }));
+  const mappedFindings: Finding[] = findings.map((f) => {
+    const verificationStatus = mapDbVerificationStatus(f.verificationStatus);
+    const feedbackState = mapDbFeedbackState(f.feedbackState);
+    return {
+      id: f.findingKey,
+      repositoryId: `${payload.repositoryOwner}/${payload.repositoryName}`,
+      pullRequestId: payload.pullRequestNumber,
+      filePath: f.filePath,
+      ruleId: f.ruleId,
+      title: f.title,
+      severity: f.severity as Finding["severity"],
+      confidence: f.confidence,
+      line: f.lineNumber,
+      ...(typeof f.startLine === "number" ? { startLine: f.startLine } : {}),
+      ...(typeof f.endLine === "number" ? { endLine: f.endLine } : {}),
+      column: 1,
+      evidence: f.evidence ?? "",
+      explanation: f.description,
+      description: f.description,
+      suggestion: f.recommendation,
+      suggestedFix: f.recommendation,
+      ...(f.suggestedReplacement
+        ? { suggestedReplacement: f.suggestedReplacement }
+        : {}),
+      ...(f.model ? { model: f.model } : {}),
+      ...(f.promptVersion ? { promptVersion: f.promptVersion } : {}),
+      ...(verificationStatus ? { verificationStatus } : {}),
+      ...(feedbackState ? { feedbackState } : {}),
+      source: (f.source === "ai" ? "ai" : "deterministic") as Finding["source"],
+      ...(f.category ? { category: f.category } : {}),
+      ...(f.analyzer ? { analyzer: f.analyzer } : {}),
+      inlineCommentLine: f.lineNumber
+    };
+  });
 
   const presentedFindings = mappedFindings.slice(0, maxComments);
   const riskAssessment = calculatePrRisk(mappedFindings);
   const codeStrength = calculateCodeStrength(mappedFindings);
+  const limitedConfidence = assessLimitedConfidence({
+    findings: mappedFindings,
+    aiReviewStatus: result.aiReviewStatus as RepositoryReviewResult["aiReviewStatus"],
+    aiReviewMessage:
+      result.aiReviewMessage ?? `AI review status: ${result.aiReviewStatus}`,
+    unmeasuredDimensions: codeStrength.unmeasuredDimensions
+  });
 
   return {
     repositoryId: `${payload.repositoryOwner}/${payload.repositoryName}`,
@@ -163,6 +298,7 @@ function buildReviewResultFromPersisted(
       ...codeStrength,
       score: result.codeStrengthScore
     },
+    limitedConfidence,
     findingStats: {
       totalCount: result.totalFindingsCount,
       presentedCount: Math.min(
@@ -185,6 +321,81 @@ function buildReviewResultFromPersisted(
   };
 }
 
+function resolveExplicitAnalyzersConfig(
+  analyzers?: WorkerAnalyzersConfig
+): WorkerAnalyzersConfig {
+  const validated = validateWorkerAnalyzersConfig(analyzers);
+  return {
+    semgrep:
+      validated?.semgrep?.enabled === true
+        ? validated.semgrep
+        : { enabled: false },
+    gitleaks:
+      validated?.gitleaks?.enabled === true
+        ? validated.gitleaks
+        : { enabled: false },
+    npmAudit:
+      validated?.npmAudit?.enabled === true
+        ? validated.npmAudit
+        : { enabled: false },
+    osvScanner:
+      validated?.osvScanner?.enabled === true
+        ? validated.osvScanner
+        : { enabled: false }
+  };
+}
+
+const SCANNER_NAMES: ReadonlyArray<{
+  name: WorkerScannerName;
+  configKey: keyof WorkerAnalyzersConfig;
+}> = [
+  { name: "semgrep", configKey: "semgrep" },
+  { name: "gitleaks", configKey: "gitleaks" },
+  { name: "npm-audit", configKey: "npmAudit" },
+  { name: "osv-scanner", configKey: "osvScanner" }
+];
+
+function extractWorkerScannerStatuses(
+  reviewResult: RepositoryReviewResult,
+  resolvedAnalyzers: WorkerAnalyzersConfig
+): WorkerScannerStatus[] {
+  const ranPipeline = reviewResult.analyzerStatuses.length > 0;
+  return SCANNER_NAMES.map(({ name, configKey }) => {
+    const enabled = resolvedAnalyzers[configKey]?.enabled === true;
+    const entry = reviewResult.analyzerStatuses.find((a) => a.analyzer === name);
+    if (!entry) {
+      const missingStatus = enabled && ranPipeline ? "unavailable" : "skipped";
+      return {
+        analyzer: name,
+        enabled,
+        status: missingStatus,
+        findingCount: 0,
+        durationMs: 0,
+        reason:
+          missingStatus === "unavailable"
+            ? `Scanner ${name} did not report a status.`
+            : `${name} analyzer skipped.`
+      };
+    }
+    return {
+      analyzer: name,
+      enabled,
+      status: entry.status === "error" ? "failed" : entry.status,
+      findingCount: entry.findingCount,
+      durationMs: entry.durationMs,
+      ...(entry.reason ? { reason: entry.reason } : {})
+    };
+  });
+}
+
+function formatScannerStatusSummary(
+  scannerStatuses: readonly WorkerScannerStatus[]
+): string {
+  return scannerStatuses
+    .map((s) => `${s.analyzer}: ${s.status}`)
+    .join(", ");
+}
+
 /**
  * Create the Stage 3 Milestone 6 BullMQ job processor executing PR reviews via the
  * Phase 2 reviewRepositoryDiff pipeline and persisting ReviewResult + ReviewFinding records.
@@ -195,7 +406,14 @@ export function createReviewWorkerProcessor(
   const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
   const runRepositoryReview = options.reviewRunner ?? reviewRepositoryDiff;
   const logger = options.logger;
+  const resolvedAnalyzers = resolveExplicitAnalyzersConfig(
+    options.reviewOptions?.analyzers
+  );
+  const shouldLoadDependencyManifests =
+    resolvedAnalyzers.npmAudit?.enabled === true ||
+    resolvedAnalyzers.osvScanner?.enabled === true;
 
+  const hasExplicitAiReviewer = options.aiReviewer !== undefined;
   const resolvedAiReviewer: AiFileReviewer | undefined =
     options.aiReviewer === null
       ? undefined
@@ -249,6 +467,26 @@ export function createReviewWorkerProcessor(
       let reviewGithubClient: ReturnType<
         GitHubClientFactoryLike["forInstallation"]
       > | undefined;
+      const reviewStartedAtMs = Date.now();
+      const usageAccumulator = createUsageAccumulator();
+      const recordUsageSafe = async (
+        reviewStatus: "COMPLETED" | "FAILED" | "SUPERSEDED"
+      ): Promise<void> => {
+        if (!claim.job || !options.persistence.reviewUsage) return;
+        const snapshot = usageAccumulator.snapshot(
+          Date.now() - reviewStartedAtMs
+        );
+        await options.persistence.reviewUsage
+          .upsert({
+            reviewJobId: claim.job.id,
+            installationId: payload.installationId,
+            repositoryId: payload.repositoryId,
+            pullRequestNumber: payload.pullRequestNumber,
+            reviewStatus,
+            ...snapshot
+          })
+          .catch(() => undefined);
+      };
       try {
         const githubClient = (reviewGithubClient =
           options.githubClientFactory.forInstallation(payload.installationId));
@@ -291,29 +529,106 @@ export function createReviewWorkerProcessor(
           return;
         }
 
-        checkRunId = await githubClient.startReviewCheckRun?.(
-          payload.repositoryOwner,
-          payload.repositoryName,
-          {
-            headSha: payload.headSha,
-            externalId: jobId,
-            summary: `Reviewing pull request #${payload.pullRequestNumber} at ${payload.headSha.slice(0, 12)}.`
-          }
-        );
+        try {
+          checkRunId = await githubClient.startReviewCheckRun?.(
+            payload.repositoryOwner,
+            payload.repositoryName,
+            {
+              headSha: payload.headSha,
+              externalId: jobId,
+              summary: `Reviewing pull request #${payload.pullRequestNumber} at ${payload.headSha.slice(0, 12)}.`
+            }
+          );
+        } catch (checkError) {
+          const classifiedCheckErr = classifyWorkerError(checkError);
+          checkRunId = undefined;
+          logger?.warn?.(
+            {
+              jobId,
+              pullRequestNumber: payload.pullRequestNumber,
+              code: classifiedCheckErr.code,
+              error: classifiedCheckErr.safeMessage
+            },
+            "Failed to create GitHub Check Run; continuing PR review and comment publication."
+          );
+        }
 
         const finishCheckRun = async (
-          conclusion: "success" | "failure" | "cancelled",
+          conclusion: "success" | "failure" | "neutral" | "cancelled",
           title: string,
           summary: string
         ): Promise<void> => {
           if (checkRunId === undefined) return;
-          await githubClient.completeReviewCheckRun?.(
-            payload.repositoryOwner,
-            payload.repositoryName,
-            checkRunId,
-            { conclusion, title, summary }
-          );
+          try {
+            await githubClient.completeReviewCheckRun?.(
+              payload.repositoryOwner,
+              payload.repositoryName,
+              checkRunId,
+              { conclusion, title, summary }
+            );
+          } catch (checkError) {
+            const classifiedCheckErr = classifyWorkerError(checkError);
+            logger?.warn?.(
+              {
+                jobId,
+                pullRequestNumber: payload.pullRequestNumber,
+                checkRunId,
+                code: classifiedCheckErr.code,
+                error: classifiedCheckErr.safeMessage
+              },
+              "Failed to update GitHub Check Run; review result and comments were not reverted."
+            );
+          }
         };
+
+        // Load persistent repository settings (safe defaults when unconfigured).
+        const repoSettings = options.persistence.repositorySettings
+          ? await options.persistence.repositorySettings.getEffective({
+              installationId: payload.installationId,
+              repositoryId: payload.repositoryId,
+              repositoryOwner: payload.repositoryOwner,
+              repositoryName: payload.repositoryName
+            })
+          : null;
+
+        if (repoSettings && !repoSettings.autoReviewEnabled) {
+          await finishCheckRun(
+            "cancelled",
+            "Review skipped",
+            "Automated reviews are disabled in repository settings."
+          );
+          await options.persistence.reviewJobs.markSupersededIfNotCompleted(
+            jobId,
+            "AUTO_REVIEW_DISABLED"
+          );
+          await recordUsageSafe("SUPERSEDED");
+          logger?.info?.(
+            { jobId, repositoryId: payload.repositoryId },
+            "Skipped PR review job because automated reviews are disabled in repository settings."
+          );
+          return;
+        }
+
+        const effectiveAnalyzers: WorkerAnalyzersConfig = repoSettings && !repoSettings.isDefault
+          ? {
+              semgrep:
+                resolvedAnalyzers.semgrep?.enabled && repoSettings.enableSemgrep
+                  ? resolvedAnalyzers.semgrep
+                  : { enabled: false },
+              gitleaks:
+                resolvedAnalyzers.gitleaks?.enabled && repoSettings.enableGitleaks
+                  ? resolvedAnalyzers.gitleaks
+                  : { enabled: false },
+              npmAudit:
+                resolvedAnalyzers.npmAudit?.enabled && repoSettings.enableNpmAudit
+                  ? resolvedAnalyzers.npmAudit
+                  : { enabled: false },
+              osvScanner:
+                resolvedAnalyzers.osvScanner?.enabled && repoSettings.enableOsvScanner
+                  ? resolvedAnalyzers.osvScanner
+                  : { enabled: false }
+            }
+          : resolvedAnalyzers;
 
         // Resume from already-persisted ReviewResult on publication retries without re-running analysis.
         const existingPersisted = claim.job
@@ -363,9 +678,29 @@ export function createReviewWorkerProcessor(
             },
             {
               maxFiles: options.reviewOptions?.maxFiles,
-              maxSnapshotBytes: options.reviewOptions?.maxSnapshotBytes
+              maxSnapshotBytes: options.reviewOptions?.maxSnapshotBytes,
+              maxSourceSnapshotBytes:
+                options.reviewOptions?.maxSourceSnapshotBytes,
+              maxLockfileSnapshotBytes:
+                options.reviewOptions?.maxLockfileSnapshotBytes,
+              includeUnchangedContext:
+                options.reviewOptions?.includeUnchangedContext,
+              maxContextFiles: options.reviewOptions?.maxContextFiles,
+              maxContextBytes: options.reviewOptions?.maxContextBytes,
+              includeDependencyManifests: shouldLoadDependencyManifests
             }
           );
+
+          if (snapshot.warnings.length > 0) {
+            logger?.warn?.(
+              {
+                jobId,
+                pullRequestNumber: payload.pullRequestNumber,
+                warnings: snapshot.warnings
+              },
+              "PR snapshot loader reached one or more file/budget limits."
+            );
+          }
 
           if (snapshot.emptyDiff) {
             reviewResult = buildEmptyDiffReviewResult(
@@ -373,10 +708,16 @@ export function createReviewWorkerProcessor(
               Boolean(resolvedAiReviewer)
             );
           } else {
+            const jobAiReviewer = !hasExplicitAiReviewer
+              ? createGroqDiffAiReviewer({
+                  logger,
+                  onUsage: (evt) => usageAccumulator.record(evt)
+                })
+              : resolvedAiReviewer;
             const perRunAiReviewer =
-              options.aiReviewer === undefined && resolvedAiReviewer
-                ? createPrBudgetedAiReviewer(resolvedAiReviewer)
-                : resolvedAiReviewer;
+              !hasExplicitAiReviewer && jobAiReviewer
+                ? createPrBudgetedAiReviewer(jobAiReviewer)
+                : jobAiReviewer;
             const deps: RepositoryReviewDependencies | undefined =
               perRunAiReviewer
                 ? { aiReviewer: perRunAiReviewer }
@@ -390,17 +731,66 @@ export function createReviewWorkerProcessor(
                 headSha: payload.headSha,
                 diff: snapshot.diff,
                 files: snapshot.files,
+                snapshotWarnings: snapshot.warnings,
                 config: {
-                  reviewMode: options.reviewOptions?.reviewMode ?? "changed-lines",
-                  minConfidence: options.reviewOptions?.minConfidence,
-                  maxComments: options.reviewOptions?.maxComments,
+                  reviewMode:
+                    repoSettings && !repoSettings.isDefault
+                      ? repoSettings.reviewMode
+                      : (options.reviewOptions?.reviewMode ?? "changed-lines"),
+                  minConfidence:
+                    repoSettings && !repoSettings.isDefault
+                      ? repoSettings.minConfidence
+                      : options.reviewOptions?.minConfidence,
+                  maxComments:
+                    repoSettings && !repoSettings.isDefault
+                      ? repoSettings.maxComments
+                      : options.reviewOptions?.maxComments,
                   tokenBudget: options.reviewOptions?.tokenBudget,
-                  enableTypeCheck: options.reviewOptions?.enableTypeCheck,
-                  enableAstContext: options.reviewOptions?.enableAstContext
+                  enableTypeCheck:
+                    repoSettings && !repoSettings.isDefault
+                      ? repoSettings.enableTypeCheck
+                      : options.reviewOptions?.enableTypeCheck,
+                  enableAstContext:
+                    repoSettings && !repoSettings.isDefault
+                      ? repoSettings.enableAstContext
+                      : options.reviewOptions?.enableAstContext,
+                  ...(repoSettings &&
+                  !repoSettings.isDefault &&
+                  repoSettings.ignorePatterns.length > 0
+                    ? { ignorePatterns: repoSettings.ignorePatterns }
+                    : {}),
+                  ...(repoSettings &&
+                  !repoSettings.isDefault &&
+                  repoSettings.includePatterns.length > 0
+                    ? { includePatterns: repoSettings.includePatterns }
+                    : {}),
+                  analyzers: effectiveAnalyzers
                 }
               },
               deps
             );
+
+            if (repoSettings && !repoSettings.isDefault) {
+              const minRank = SEVERITY_RANK[repoSettings.minSeverity] ?? 1;
+              const filteredPresented = reviewResult.findings.filter(
+                (f) => (SEVERITY_RANK[f.severity] ?? 1) >= minRank
+              );
+              if (filteredPresented.length !== reviewResult.findings.length) {
+                reviewResult = {
+                  ...reviewResult,
+                  findings: filteredPresented,
+                  findingStats: {
+                    ...reviewResult.findingStats,
+                    presentedCount: filteredPresented.length,
+                    omittedCount: Math.max(
+                      0,
+                      reviewResult.findingStats.totalCount -
+                        filteredPresented.length
+                    )
+                  }
+                };
+              }
+            }
           }
 
           // Stale SHA check #2: verify live PR head SHA again immediately after analysis.
@@ -454,6 +844,9 @@ export function createReviewWorkerProcessor(
           // Stale SHA check #3 + atomic DB persistence of ReviewResult and ReviewFinding.
           // ReviewJob stays PROCESSING until GitHub comment publication finishes so retries
           // can resume publication if GitHub returns a transient 429/5xx error.
+          const executionUsage = usageAccumulator.snapshot(
+            Date.now() - reviewStartedAtMs
+          );
           const persisted =
             await options.persistence.reviewResults.persistResultAndCompleteJob({
               jobId,
@@ -462,8 +855,14 @@ export function createReviewWorkerProcessor(
               pullRequestNumber: payload.pullRequestNumber,
               headSha: payload.headSha,
               review: reviewResult,
+              executionMetadata: {
+                reviewStatus: "COMPLETED",
+                ...executionUsage
+              },
               completeJob: false
             });
+
+          await recordUsageSafe(persisted.stale ? "SUPERSEDED" : "COMPLETED");
 
           if (persisted.stale || !persisted.reviewResult) {
             await finishCheckRun(
@@ -550,13 +949,64 @@ export function createReviewWorkerProcessor(
           );
         }
 
-        await finishCheckRun(
+        const scannerStatuses = extractWorkerScannerStatuses(
+          reviewResult,
+          resolvedAnalyzers
+        );
+        const anyScannerEnabled = scannerStatuses.some((s) => s.enabled);
+        const incompleteEnabledScanners = scannerStatuses.filter(
+          (s) =>
+            s.enabled && (s.status === "unavailable" || s.status === "failed")
+        );
+
+        const checkRunConclusion: "success" | "failure" | "neutral" =
           reviewResult.prRisk === "Critical" || reviewResult.prRisk === "High"
             ? "failure"
-            : "success",
-          `${reviewResult.prRisk} risk · ${persistedFindingsCount} finding(s)`,
-          reviewResult.summary
+            : incompleteEnabledScanners.length > 0
+              ? "neutral"
+              : "success";
+        const checkRunTitle =
+          incompleteEnabledScanners.length > 0
+            ? `${reviewResult.prRisk} risk · ${persistedFindingsCount} finding(s) (${incompleteEnabledScanners.length} scanner(s) incomplete)`
+            : `${reviewResult.prRisk} risk · ${persistedFindingsCount} finding(s)`;
+        const checkRunSummaryParts = [reviewResult.summary];
+        if (anyScannerEnabled) {
+          checkRunSummaryParts.push(
+            `Security & dependency scanners: ${formatScannerStatusSummary(scannerStatuses)}.`
+          );
+          if (incompleteEnabledScanners.length > 0) {
+            checkRunSummaryParts.push(
+              `Warning: ${incompleteEnabledScanners.map((s) => `${s.analyzer} (${s.status})`).join(", ")} did not complete.`
+            );
+          }
+        }
+        if (reviewResult.limitedConfidence?.active) {
+          checkRunSummaryParts.push(
+            `Limited Confidence: ${reviewResult.limitedConfidence.summary}`
+          );
+        }
+        const checkRunSummary = checkRunSummaryParts.join("\n\n");
+
+        await finishCheckRun(
+          checkRunConclusion,
+          checkRunTitle,
+          checkRunSummary
         );
+
+        if (incompleteEnabledScanners.length > 0) {
+          logger?.warn?.(
+            {
+              jobId,
+              pullRequestNumber: payload.pullRequestNumber,
+              incompleteScanners: incompleteEnabledScanners.map((s) => ({
+                analyzer: s.analyzer,
+                status: s.status,
+                reason: s.reason
+              }))
+            },
+            "One or more enabled security/dependency scanners did not complete."
+          );
+        }
 
         logger?.info?.(
           {
@@ -566,6 +1016,11 @@ export function createReviewWorkerProcessor(
             codeStrengthScore: Math.round(reviewResult.codeStrength.score),
             findingsCount: persistedFindingsCount,
             aiReviewStatus: reviewResult.aiReviewStatus,
+            scannerStatuses: scannerStatuses.map((s) => ({
+              analyzer: s.analyzer,
+              status: s.status,
+              findingCount: s.findingCount
+            })),
             alreadyCompleted: alreadyCompletedFlag,
             published: pubOutcome.published,
             inlineCreated: pubOutcome.inlineCreatedCount,
@@ -608,6 +1063,7 @@ export function createReviewWorkerProcessor(
         }
 
         if (!classified.transient) {
+          await recordUsageSafe("FAILED");
           await options.persistence.reviewJobs
             .markFailedIfNotCompleted(jobId, classified.code)
             .catch(() => undefined);

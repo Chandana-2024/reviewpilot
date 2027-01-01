@@ -436,4 +436,123 @@ describe("GitHub webhook signature & route verification", () => {
     nowMs += 6000;
     expect(store.size()).toBe(0);
   });
+
+  it("accepts and normalizes pull_request review_requested webhook events", async () => {
+    const handler = vi.fn().mockResolvedValue({
+      queued: true,
+      persisted: true,
+      jobId: "pr-review__inst-1001"
+    });
+    app = await buildApp({
+      webhookOptions: { eventHandler: { handle: handler } }
+    });
+
+    const body = JSON.stringify(
+      makePullRequestPayload({
+        action: "review_requested",
+        requested_reviewer: { id: 99, login: "reviewer-bot" }
+      })
+    );
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/webhooks/github",
+      headers: {
+        "content-type": "application/json",
+        "x-hub-signature-256": signRawBody(body, secret),
+        "x-github-event": "pull_request",
+        "x-github-delivery": "deliv-review-requested-1"
+      },
+      payload: body
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(res.json()).toMatchObject({
+      accepted: true,
+      status: "accepted",
+      event: "pull_request",
+      action: "review_requested"
+    });
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handler.mock.calls[0]![0]).toMatchObject({
+      event: "pull_request",
+      action: "review_requested",
+      deliveryId: "deliv-review-requested-1"
+    });
+  });
+
+  it("accepts all supported installation, installation_repositories, and pull_request lifecycle actions", async () => {
+    const received: NormalizedWebhookEvent[] = [];
+    app = await buildApp({
+      webhookOptions: {
+        eventHandler: {
+          handle: (evt) => {
+            received.push(evt);
+          }
+        }
+      }
+    });
+
+    const cases: Array<{
+      event: string;
+      deliveryId: string;
+      payload: Record<string, unknown>;
+    }> = [
+      ...(["reopened", "ready_for_review", "closed"] as const).map(
+        (action) => ({
+          event: "pull_request",
+          deliveryId: `deliv-pr-${action}`,
+          payload: makePullRequestPayload({ action })
+        })
+      ),
+      ...(["deleted", "suspend", "unsuspend", "new_permissions_accepted"] as const).map(
+        (action) => ({
+          event: "installation",
+          deliveryId: `deliv-inst-${action}`,
+          payload: {
+            action,
+            installation: {
+              id: 1001,
+              account: { login: "Chandana-2024", type: "User" }
+            }
+          }
+        })
+      ),
+      {
+        event: "installation_repositories",
+        deliveryId: "deliv-inst-repo-removed",
+        payload: {
+          action: "removed",
+          installation: { id: 1001 },
+          repositories_removed: [
+            { id: 2003, name: "demo", full_name: "Chandana-2024/demo" }
+          ]
+        }
+      }
+    ];
+
+    for (const c of cases) {
+      const raw = JSON.stringify(c.payload);
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/webhooks/github",
+        headers: {
+          "content-type": "application/json",
+          "x-hub-signature-256": signRawBody(raw, secret),
+          "x-github-event": c.event,
+          "x-github-delivery": c.deliveryId
+        },
+        payload: raw
+      });
+      expect(res.statusCode).toBe(202);
+      expect(res.json()).toMatchObject({
+        accepted: true,
+        status: "accepted",
+        event: c.event,
+        deliveryId: c.deliveryId
+      });
+    }
+
+    expect(received).toHaveLength(cases.length);
+  });
 });

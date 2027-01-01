@@ -25,8 +25,11 @@ import {
   type GitHubClientFactoryLike
 } from "./review-processor.js";
 import {
+  loadWorkerAnalyzersConfigFromEnv,
   redactWorkerSecrets,
+  validateWorkerAnalyzersConfig,
   type AiFileReviewer,
+  type WorkerAnalyzersConfig,
   type WorkerLogger,
   type WorkerReviewOptions
 } from "./worker-types.js";
@@ -165,6 +168,33 @@ export async function startWorkerRuntime(
   const concurrency =
     Number.isInteger(concurrencyRaw) && concurrencyRaw > 0 ? concurrencyRaw : 2;
 
+  const envAnalyzers = loadWorkerAnalyzersConfigFromEnv(env);
+  const overrideAnalyzers = validateWorkerAnalyzersConfig(
+    options?.reviewOptions?.analyzers
+  );
+  const mergedAnalyzers: WorkerAnalyzersConfig = {
+    semgrep: { ...envAnalyzers.semgrep, ...overrideAnalyzers?.semgrep },
+    gitleaks: { ...envAnalyzers.gitleaks, ...overrideAnalyzers?.gitleaks },
+    npmAudit: { ...envAnalyzers.npmAudit, ...overrideAnalyzers?.npmAudit },
+    osvScanner: {
+      ...envAnalyzers.osvScanner,
+      ...overrideAnalyzers?.osvScanner
+    }
+  };
+
+  const parseOptPosInt = (raw?: string): number | undefined => {
+    if (raw === undefined || raw.trim() === "") return undefined;
+    const n = Number(raw.trim());
+    return Number.isInteger(n) && n > 0 ? n : undefined;
+  };
+  const parseOptBool = (raw?: string): boolean | undefined => {
+    if (raw === undefined || raw.trim() === "") return undefined;
+    const norm = raw.trim().toLowerCase();
+    if (norm === "true" || norm === "1") return true;
+    if (norm === "false" || norm === "0") return false;
+    return undefined;
+  };
+
   const processor = createReviewWorkerProcessor({
     persistence: resolvedPersistence,
     githubClientFactory,
@@ -175,7 +205,13 @@ export async function startWorkerRuntime(
     reviewOptions: {
       minConfidence: env.REVIEW_MIN_CONFIDENCE,
       maxComments: env.REVIEW_MAX_COMMENTS,
-      ...options?.reviewOptions
+      maxSourceSnapshotBytes: parseOptPosInt(env.REVIEW_MAX_SOURCE_BYTES),
+      maxLockfileSnapshotBytes: parseOptPosInt(env.REVIEW_MAX_LOCKFILE_BYTES),
+      maxContextFiles: parseOptPosInt(env.REVIEW_MAX_CONTEXT_FILES),
+      maxContextBytes: parseOptPosInt(env.REVIEW_MAX_CONTEXT_BYTES),
+      includeUnchangedContext: parseOptBool(env.REVIEW_INCLUDE_UNCHANGED_CONTEXT),
+      ...options?.reviewOptions,
+      analyzers: mergedAnalyzers
     }
   });
 

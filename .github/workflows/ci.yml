@@ -1,0 +1,61 @@
+name: CI & Deterministic Benchmark
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck, Test, Build & Deterministic Benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npm run db:generate
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit & integration tests (no live DB/API secrets required)
+        run: npm run test
+
+      - name: Build all workspaces
+        run: npm run build
+
+      - name: Run deterministic benchmark & regression check
+        run: npm run benchmark:deterministic
+
+      - name: Audit production dependencies (informational; tracks upstream major advisories)
+        run: |
+          npm audit --omit=dev --json > npm-audit-report.json || true
+          npm audit --omit=dev --audit-level=high || echo "::warning::Known upstream high-severity advisories detected; inspect npm-audit-report.json"
+
+      - name: Upload deterministic benchmark & audit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deterministic-benchmark-and-audit-reports
+          path: |
+            benchmark-reports/benchmark-deterministic.json
+            benchmark-reports/benchmark-deterministic.md
+            npm-audit-report.json
+          if-no-files-found: warn
+          retention-days: 14

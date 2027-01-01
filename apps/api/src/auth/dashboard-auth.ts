@@ -15,6 +15,7 @@ import {
   serializeCookie,
   type DashboardSessionRepository
 } from "./dashboard-session.js";
+import { resolveRuntimeMode } from "./security-config.js";
 
 const GitHubUserSchema = z.object({
   id: z.number().int().positive(),
@@ -37,7 +38,7 @@ export interface DashboardAuthOptions {
 }
 
 function secureCookies(env: NodeJS.ProcessEnv): boolean {
-  return env.NODE_ENV === "production";
+  return resolveRuntimeMode(env) === "production";
 }
 
 function getOAuthConfig(env: NodeJS.ProcessEnv) {
@@ -53,7 +54,7 @@ function getOAuthConfig(env: NodeJS.ProcessEnv) {
     throw new Error("GITHUB_OAUTH_CALLBACK_URL must be a valid URL.");
   }
   if (
-    env.NODE_ENV === "production" &&
+    resolveRuntimeMode(env) === "production" &&
     parsedCallback.protocol !== "https:"
   ) {
     throw new Error("GitHub OAuth callback URL must use HTTPS in production.");

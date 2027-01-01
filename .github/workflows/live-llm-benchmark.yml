@@ -1,0 +1,66 @@
+name: Optional Live LLM Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      detector_model:
+        description: "Optional detector model override"
+        required: false
+        type: string
+      verifier_model:
+        description: "Optional verifier model override"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  live-benchmark:
+    name: Live LLM Evaluation (Requires GROQ_API_KEY Secret)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npm run db:generate
+
+      - name: Build workspaces
+        run: npm run build
+
+      - name: Run live LLM benchmark
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          LLM_DETECTOR_MODEL: ${{ inputs.detector_model }}
+          LLM_VERIFIER_MODEL: ${{ inputs.verifier_model }}
+          LLM_INPUT_COST_PER_1M_TOKENS_USD: ${{ secrets.LLM_INPUT_COST_PER_1M_TOKENS_USD }}
+          LLM_OUTPUT_COST_PER_1M_TOKENS_USD: ${{ secrets.LLM_OUTPUT_COST_PER_1M_TOKENS_USD }}
+        run: |
+          if [ -z "$GROQ_API_KEY" ]; then
+            echo "GROQ_API_KEY secret is not configured. Skipping live LLM benchmark cannot produce real results."
+            exit 1
+          fi
+          npm run benchmark:live
+
+      - name: Upload live benchmark reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-llm-benchmark-reports
+          path: |
+            benchmark-reports/benchmark-live.json
+            benchmark-reports/benchmark-live.md
+          if-no-files-found: warn
+          retention-days: 30

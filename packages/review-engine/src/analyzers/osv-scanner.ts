@@ -58,6 +58,8 @@ export interface OsvScannerConfig {
   executable?: string | undefined;
   timeoutMs?: number | undefined;
   offline?: boolean | undefined;
+  /** Absolute host/runner directory containing a pre-fetched OSV advisory DB (mounted read-only at /osv-db). */
+  offlineDbDir?: string | undefined;
   runner?: CommandRunner | undefined;
 }
 
@@ -206,13 +208,29 @@ export async function runOsvScannerAnalyzer(
   const runner = config?.runner ?? defaultCommandRunner;
   const executable = config?.executable ?? "osv-scanner";
   const timeoutMs = Math.max(500, config?.timeoutMs ?? 15000);
+  const offlineDbDir = config?.offlineDbDir?.trim() || undefined;
+  const offline = config?.offline ?? true;
+
+  if (!config?.runner && !offlineDbDir) {
+    return {
+      analyzer: "osv-scanner",
+      status: "unavailable",
+      findings: [],
+      reason:
+        "OSV-Scanner runs with --network none and requires a pre-fetched offline advisory DB directory via REVIEW_OSV_DB_DIR.",
+      durationMs: Date.now() - startMs
+    };
+  }
 
   const isolatedFiles = Object.fromEntries(lockEntries);
 
   return withTempWorkspace(isolatedFiles, async (workspaceDir) => {
     const args = ["scan", "--format", "json"];
-    if (config?.offline) {
+    if (offline) {
       args.push("--offline");
+      if (offlineDbDir) {
+        args.push("--offline-vulnerabilities");
+      }
     }
     args.push("--recursive", ".");
 
@@ -220,7 +238,17 @@ export async function runOsvScannerAnalyzer(
       command: executable,
       args,
       cwd: workspaceDir,
-      timeoutMs
+      timeoutMs,
+      ...(offlineDbDir
+        ? {
+            offlineDataMounts: [
+              { source: offlineDbDir, target: "/osv-db" as const }
+            ],
+            extraEnv: {
+              OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY: "/osv-db"
+            }
+          }
+        : {})
     });
 
     if (res.notFound) {
@@ -240,6 +268,18 @@ export async function runOsvScannerAnalyzer(
         status: "error",
         findings: [],
         reason: `OSV-Scanner timed out after ${timeoutMs}ms.`,
+        durationMs: Date.now() - startMs
+      };
+    }
+
+    if (res.exitCode === null) {
+      return {
+        analyzer: "osv-scanner",
+        status: "error",
+        findings: [],
+        reason:
+          res.errorMessage ??
+          "OSV-Scanner failed to execute without an exit code.",
         durationMs: Date.now() - startMs
       };
     }

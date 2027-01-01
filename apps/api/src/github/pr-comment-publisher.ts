@@ -8,7 +8,13 @@ import {
 } from "@review-bot/review-engine";
 import type { PersistenceUnit, PullRequestCommentRecord } from "../db/index.js";
 import type { GitHubInstallationClient } from "./github-client.js";
-import { GitHubApiError, redactGitHubSecrets } from "./github-types.js";
+import {
+  GitHubApiError,
+  redactGitHubSecrets,
+  type GitHubInstallationInfo,
+  type GitHubIssueComment,
+  type GitHubPullRequestReviewComment
+} from "./github-types.js";
 
 export const DEFAULT_MAX_INLINE_COMMENTS = 25;
 export const DEFAULT_PUBLICATION_LEASE_MS = 60_000;
@@ -17,6 +23,159 @@ const MAX_GITHUB_COMMENT_CHARS = 60_000;
 const SUMMARY_MARKER = "<!-- reviewpilot:summary -->";
 const INLINE_MARKER_REGEX =
   /<!--\s*reviewpilot:inline\s+key="([^"]+)"(?:\s+rule="([^"]*)")?(?:\s+state="([^"]+)")?\s*-->/;
+const GITHUB_APP_SLUG_REGEX = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i;
+const GITHUB_BOT_LOGIN_REGEX = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\[bot\]$/i;
+
+export interface VerifiedBotIdentity {
+  appId: number | null;
+  appSlug: string | null;
+  botLogin: string | null;
+}
+
+type CommentOwnershipFields =
+  | Pick<
+      GitHubPullRequestReviewComment,
+      | "id"
+      | "userLogin"
+      | "userType"
+      | "performedViaGitHubAppId"
+      | "performedViaGitHubAppSlug"
+    >
+  | Pick<
+      GitHubIssueComment,
+      | "id"
+      | "userLogin"
+      | "userType"
+      | "performedViaGitHubAppId"
+      | "performedViaGitHubAppSlug"
+    >;
+
+function isNonEmptyCommentId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    value !== "null" &&
+    value !== "undefined" &&
+    value !== "NaN"
+  );
+}
+
+/**
+ * Derive the authenticated GitHub App bot identity from installation metadata.
+ * Returns null (fail-closed) when neither appSlug nor appId can be verified.
+ */
+export function resolveVerifiedBotIdentity(
+  installation: GitHubInstallationInfo | null | undefined
+): VerifiedBotIdentity | null {
+  if (!installation || typeof installation !== "object") {
+    return null;
+  }
+
+  const appId =
+    typeof installation.appId === "number" &&
+    Number.isSafeInteger(installation.appId) &&
+    installation.appId > 0
+      ? installation.appId
+      : null;
+
+  const rawSlug =
+    typeof installation.appSlug === "string"
+      ? installation.appSlug.trim().toLowerCase()
+      : "";
+  const appSlug =
+    rawSlug && GITHUB_APP_SLUG_REGEX.test(rawSlug) ? rawSlug : null;
+
+  const botLogin = appSlug ? `${appSlug}[bot]` : null;
+  if (!botLogin && appId === null) {
+    return null;
+  }
+
+  return { appId, appSlug, botLogin };
+}
+
+/**
+ * Strictly verify that a GitHub comment was authored by the authenticated ReviewPilot
+ * GitHub App bot. Fails closed on missing author info, mismatched app metadata,
+ * non-bot accounts, or unavailable bot identity.
+ */
+export function isVerifiedBotComment(
+  comment: CommentOwnershipFields | null | undefined,
+  botIdentity: VerifiedBotIdentity | null
+): boolean {
+  if (!comment || typeof comment !== "object") {
+    return false;
+  }
+  if (!isNonEmptyCommentId(comment.id)) {
+    return false;
+  }
+  if (!botIdentity) {
+    return false;
+  }
+
+  if (
+    comment.performedViaGitHubAppId !== undefined &&
+    comment.performedViaGitHubAppId !== null
+  ) {
+    if (
+      typeof comment.performedViaGitHubAppId !== "number" ||
+      !Number.isSafeInteger(comment.performedViaGitHubAppId) ||
+      comment.performedViaGitHubAppId <= 0
+    ) {
+      return false;
+    }
+    if (
+      botIdentity.appId !== null &&
+      comment.performedViaGitHubAppId !== botIdentity.appId
+    ) {
+      return false;
+    }
+  }
+
+  if (
+    comment.performedViaGitHubAppSlug !== undefined &&
+    comment.performedViaGitHubAppSlug !== null
+  ) {
+    if (typeof comment.performedViaGitHubAppSlug !== "string") {
+      return false;
+    }
+    const commentAppSlug = comment.performedViaGitHubAppSlug
+      .trim()
+      .toLowerCase();
+    if (
+      !commentAppSlug ||
+      !GITHUB_APP_SLUG_REGEX.test(commentAppSlug) ||
+      (botIdentity.appSlug !== null && commentAppSlug !== botIdentity.appSlug)
+    ) {
+      return false;
+    }
+  }
+
+  if (comment.userType !== undefined && comment.userType !== null) {
+    if (typeof comment.userType !== "string") {
+      return false;
+    }
+    if (comment.userType.trim().toLowerCase() !== "bot") {
+      return false;
+    }
+  }
+
+  if (typeof comment.userLogin !== "string") {
+    return false;
+  }
+  const login = comment.userLogin.trim().toLowerCase();
+  if (!login || !GITHUB_BOT_LOGIN_REGEX.test(login)) {
+    return false;
+  }
+
+  if (botIdentity.botLogin !== null) {
+    return login === botIdentity.botLogin;
+  }
+
+  return (
+    botIdentity.appId !== null &&
+    comment.performedViaGitHubAppId === botIdentity.appId
+  );
+}
 
 export interface MappedInlineComment {
   commentKey: string;
@@ -171,9 +330,45 @@ export function sanitizeMarkdownProse(input: string): string {
     .join("");
 }
 
+function isValidSuggestionReplacement(params: {
+  replacement: string | undefined;
+  evidence: string | undefined;
+  finding: Pick<Finding, "startLine" | "endLine" | "line" | "inlineCommentLine">;
+  isSingleCommentableLine: boolean;
+}): string | null {
+  if (!params.isSingleCommentableLine) {
+    return null;
+  }
+  const effectiveStart = params.finding.startLine ?? params.finding.line;
+  const effectiveEnd = params.finding.endLine ?? effectiveStart;
+  if (effectiveEnd !== effectiveStart) {
+    return null;
+  }
+  const raw = params.replacement;
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const cleaned = sanitizeCommentText(raw.replace(/\r\n/g, "\n")).replace(
+    /\n$/,
+    ""
+  );
+  if (!cleaned.trim()) {
+    return null;
+  }
+  // Never emit broken/fenced-escaping suggestion blocks or multi-line replacements on a single-line comment.
+  if (cleaned.includes("```") || cleaned.includes("\n")) {
+    return null;
+  }
+  if (params.evidence && cleaned.trim() === params.evidence.trim()) {
+    return null;
+  }
+  return cleaned;
+}
+
 export function formatInlineCommentBody(params: {
   finding: Finding;
   commentKey: string;
+  allowSuggestionBlock?: boolean | undefined;
 }): string {
   const { finding, commentKey } = params;
   const explanation = sanitizeMarkdownProse(
@@ -183,18 +378,47 @@ export function formatInlineCommentBody(params: {
     finding.suggestedFix?.trim() || finding.suggestion.trim()
   );
 
+  const rawConfidence = finding.confidence;
+  const confidenceText =
+    typeof rawConfidence === "number" && Number.isFinite(rawConfidence)
+      ? `${Math.round(Math.max(0, Math.min(1, rawConfidence)) * 100)}%`
+      : "unavailable";
+
+  const evidenceRaw = sanitizeCommentText(finding.evidence ?? "").trim();
+  const safeEvidenceFence =
+    evidenceRaw.length > 0 && !evidenceRaw.includes("```")
+      ? evidenceRaw
+      : null;
+
+  const validatedSuggestion = isValidSuggestionReplacement({
+    replacement: finding.suggestedReplacement,
+    evidence: finding.evidence,
+    finding,
+    isSingleCommentableLine: params.allowSuggestionBlock === true
+  });
+
   const safeCommentKey = sanitizeMarkerAttribute(commentKey);
   const safeRuleAttr = sanitizeMarkerAttribute(finding.ruleId);
   const safeRuleCode = sanitizeInlineCode(finding.ruleId);
   const safeTitle = sanitizeMarkdownProse(finding.title.trim());
   const lines = [
     `<!-- reviewpilot:inline key="${safeCommentKey}" rule="${safeRuleAttr}" -->`,
-    `**[${finding.severity}] ${safeTitle}** (\`${safeRuleCode}\`)`,
+    `**[${finding.severity}] ${safeTitle}** (\`${safeRuleCode}\`) · **Confidence:** \`${confidenceText}\``,
     "",
-    explanation,
-    "",
-    `**Recommendation:** ${recommendation}`
+    explanation
   ];
+
+  if (safeEvidenceFence) {
+    lines.push("", "**Evidence:**", "```", safeEvidenceFence, "```");
+  } else if (evidenceRaw.length > 0) {
+    lines.push("", `**Evidence:** ${sanitizeMarkdownProse(evidenceRaw)}`);
+  }
+
+  lines.push("", `**Suggested fix:** ${recommendation}`);
+
+  if (validatedSuggestion !== null) {
+    lines.push("", "```suggestion", validatedSuggestion, "```");
+  }
 
   return sanitizeCommentText(lines.join("\n"));
 }
@@ -269,10 +493,50 @@ export function formatSummaryCommentBody(params: {
     `### ReviewPilot Code Review (\`${shortSha}\`)`,
     "",
     `- **Risk Level:** \`${review.prRisk}\``,
-    `- **Code Strength:** \`${Math.round(review.codeStrength.score)}/100\``,
+    `- **Code Strength:** \`${Math.round(review.codeStrength.score)}/100\` (\`${review.codeStrength.measuredWeight}%\` measured weight${review.codeStrength.unmeasuredDimensions.length > 0 ? `; unavailable: ${review.codeStrength.unmeasuredDimensions.map((d) => sanitizeInlineCode(d)).join(", ")}` : ""})`,
     `- **AI Review:** \`${review.aiReviewStatus}\` — ${sanitizeMarkdownProse(review.aiReviewMessage)}`,
     `- **Findings:** ${totalCount} total (\`Critical\`: ${counts.critical}, \`High\`: ${counts.high}, \`Medium\`: ${counts.medium}, \`Low\`: ${counts.low}, \`Info\`: ${counts.info}) · ${inlinePublishedCount} active inline comment(s)`
   ];
+
+  const externalScannerNames = new Set([
+    "semgrep",
+    "gitleaks",
+    "npm-audit",
+    "osv-scanner"
+  ]);
+  const externalScannerStatuses = (review.analyzerStatuses ?? []).filter((s) =>
+    externalScannerNames.has(s.analyzer)
+  );
+  if (externalScannerStatuses.length > 0) {
+    const formatted = externalScannerStatuses.map((s) => {
+      const displayStatus = s.status === "error" ? "failed" : s.status;
+      return `\`${sanitizeInlineCode(s.analyzer)}\`: \`${displayStatus}\``;
+    });
+    lines.push(`- **Security & Dependency Scanners:** ${formatted.join(", ")}`);
+    const incomplete = externalScannerStatuses.filter(
+      (s) => s.status === "unavailable" || s.status === "error"
+    );
+    if (incomplete.length > 0) {
+      const details = incomplete
+        .map((s) => {
+          const displayStatus = s.status === "error" ? "failed" : s.status;
+          const reason = s.reason
+            ? ` (${sanitizeMarkdownProse(s.reason)})`
+            : "";
+          return `\`${sanitizeInlineCode(s.analyzer)}\` ${displayStatus}${reason}`;
+        })
+        .join("; ");
+      lines.push(
+        `- **Incomplete Scan Warning:** Some security/dependency scanners did not complete — ${details}.`
+      );
+    }
+  }
+
+  if (review.limitedConfidence?.active) {
+    lines.push(
+      `- **Limited Confidence:** ${sanitizeMarkdownProse(review.limitedConfidence.summary)}`
+    );
+  }
 
   if (resolvedCount > 0) {
     lines.push(`- **Resolved / Outdated:** ${resolvedCount} previous comment(s) updated`);
@@ -430,7 +694,15 @@ export function mapFindingsToGitHubInlineComments(params: {
             prevCount
           );
 
-    const body = formatInlineCommentBody({ finding, commentKey });
+    const allowSuggestionBlock =
+      diffFile.addedLines.has(candidateLine) &&
+      (finding.endLine ?? finding.startLine ?? finding.line) ===
+        (finding.startLine ?? finding.line);
+    const body = formatInlineCommentBody({
+      finding,
+      commentKey,
+      allowSuggestionBlock
+    });
     inlineComments.push({
       commentKey,
       findingKey: commentKey,
@@ -579,6 +851,85 @@ export async function publishPullRequestReview(
         )
       ]);
 
+    const safeLiveInlineComments = Array.isArray(liveInlineComments)
+      ? liveInlineComments.filter(
+          (c): c is GitHubPullRequestReviewComment =>
+            Boolean(c) &&
+            typeof c === "object" &&
+            isNonEmptyCommentId(c.id) &&
+            typeof c.body === "string"
+        )
+      : [];
+    const safeLiveIssueComments = Array.isArray(liveIssueComments)
+      ? liveIssueComments.filter(
+          (c): c is GitHubIssueComment =>
+            Boolean(c) &&
+            typeof c === "object" &&
+            isNonEmptyCommentId(c.id) &&
+            typeof c.body === "string"
+        )
+      : [];
+
+    let botIdentityResolved = false;
+    let cachedBotIdentity: VerifiedBotIdentity | null = null;
+    const getAuthenticatedBotIdentity =
+      async (): Promise<VerifiedBotIdentity | null> => {
+        if (botIdentityResolved) {
+          return cachedBotIdentity;
+        }
+        botIdentityResolved = true;
+
+        if (typeof params.githubClient.getInstallation !== "function") {
+          params.logger?.warn?.(
+            {
+              installationId: params.installationId,
+              pullNumber: params.pullNumber
+            },
+            "GitHub client does not support getInstallation(); marker-only comment reconciliation disabled."
+          );
+          return null;
+        }
+
+        try {
+          const info = await params.githubClient.getInstallation();
+          const normalized = resolveVerifiedBotIdentity(info);
+          if (!normalized) {
+            params.logger?.warn?.(
+              {
+                installationId: params.installationId,
+                pullNumber: params.pullNumber
+              },
+              "GitHub installation metadata lacked appSlug/appId; marker-only comment reconciliation disabled."
+            );
+          }
+          cachedBotIdentity = normalized;
+          return normalized;
+        } catch (error) {
+          if (
+            error instanceof GitHubApiError &&
+            (error.code === "RATE_LIMITED" || error.status >= 500)
+          ) {
+            botIdentityResolved = false;
+            throw error;
+          }
+          params.logger?.warn?.(
+            {
+              installationId: params.installationId,
+              pullNumber: params.pullNumber,
+              error:
+                error instanceof GitHubApiError
+                  ? `${error.code}:${error.status}`
+                  : error instanceof Error
+                    ? error.name
+                    : "UnknownError"
+            },
+            "Failed to resolve authenticated GitHub App identity; marker-only comment reconciliation disabled."
+          );
+          cachedBotIdentity = null;
+          return null;
+        }
+      };
+
     const dbInlineByKey = new Map<string, PullRequestCommentRecord>();
     let dbSummary: PullRequestCommentRecord | undefined;
     for (const c of dbComments) {
@@ -591,24 +942,89 @@ export async function publishPullRequestReview(
 
     const liveInlineByKey = new Map<
       string,
-      { id: string; body: string; ruleId: string | null; state: string | null }
+      {
+        id: string;
+        body: string;
+        ruleId: string | null;
+        state: string | null;
+        dbConfirmed: boolean;
+      }
     >();
-    for (const lc of liveInlineComments) {
+    for (const lc of safeLiveInlineComments) {
       const marker = extractInlineMarkerKey(lc.body);
-      if (marker.key) {
-        liveInlineByKey.set(marker.key, {
-          id: lc.id,
-          body: lc.body,
-          ruleId: marker.ruleId,
-          state: marker.state
-        });
+      if (!marker.key) {
+        continue;
+      }
+
+      const dbId = dbInlineByKey.get(marker.key)?.githubCommentId;
+      const isDbConfirmed = isNonEmptyCommentId(dbId) && dbId === lc.id;
+
+      if (!isDbConfirmed) {
+        const botIdentity = await getAuthenticatedBotIdentity();
+        if (!isVerifiedBotComment(lc, botIdentity)) {
+          params.logger?.warn?.(
+            {
+              pullNumber: params.pullNumber,
+              commentKey: marker.key,
+              githubCommentId: lc.id,
+              userLogin: lc.userLogin ?? null,
+              userType: lc.userType ?? null
+            },
+            "Ignored unverified inline marker comment during reconciliation."
+          );
+          continue;
+        }
+      }
+
+      const existingEntry = liveInlineByKey.get(marker.key);
+      if (existingEntry?.dbConfirmed && !isDbConfirmed) {
+        continue;
+      }
+
+      liveInlineByKey.set(marker.key, {
+        id: lc.id,
+        body: lc.body,
+        ruleId: marker.ruleId,
+        state: marker.state,
+        dbConfirmed: isDbConfirmed
+      });
+    }
+
+    const dbSummaryId = isNonEmptyCommentId(dbSummary?.githubCommentId)
+      ? dbSummary.githubCommentId
+      : null;
+    let liveSummaryId: string | null = dbSummaryId;
+    let liveSummaryBody: string | null = null;
+    let liveSummaryMatchedDb = false;
+
+    if (dbSummaryId) {
+      const dbSummaryLive = safeLiveIssueComments.find(
+        (ic) => ic.id === dbSummaryId
+      );
+      if (dbSummaryLive) {
+        liveSummaryBody = dbSummaryLive.body;
+        liveSummaryMatchedDb = true;
       }
     }
 
-    let liveSummaryId: string | null = dbSummary?.githubCommentId ?? null;
-    let liveSummaryBody: string | null = null;
-    for (const ic of liveIssueComments) {
-      if (hasSummaryMarker(ic.body)) {
+    if (!liveSummaryMatchedDb) {
+      for (const ic of safeLiveIssueComments) {
+        if (!hasSummaryMarker(ic.body)) {
+          continue;
+        }
+        const botIdentity = await getAuthenticatedBotIdentity();
+        if (!isVerifiedBotComment(ic, botIdentity)) {
+          params.logger?.warn?.(
+            {
+              pullNumber: params.pullNumber,
+              githubCommentId: ic.id,
+              userLogin: ic.userLogin ?? null,
+              userType: ic.userType ?? null
+            },
+            "Ignored unverified summary marker comment during reconciliation."
+          );
+          continue;
+        }
         liveSummaryId = ic.id;
         liveSummaryBody = ic.body;
         break;
@@ -637,12 +1053,20 @@ export async function publishPullRequestReview(
 
       if (existingGithubId) {
         const liveBodyHash = liveExisting ? hashBody(liveExisting.body) : null;
+        const preserveRicherRetryEvidence =
+          !dbExisting &&
+          liveExisting !== undefined &&
+          liveExisting.state !== "resolved" &&
+          liveExisting.state !== "outdated" &&
+          liveExisting.body.includes("**Evidence:**") &&
+          !item.body.includes("**Evidence:**");
         const isUnchanged =
           (dbExisting?.status === "ACTIVE" &&
             dbExisting.bodyHash === item.bodyHash &&
             liveExisting?.state !== "resolved" &&
             liveExisting?.state !== "outdated") ||
-          (liveBodyHash !== null && liveBodyHash === item.bodyHash);
+          (liveBodyHash !== null && liveBodyHash === item.bodyHash) ||
+          preserveRicherRetryEvidence;
 
         if (isUnchanged) {
           inlineSkippedDuplicateCount += 1;
@@ -658,7 +1082,10 @@ export async function publishPullRequestReview(
             lineNumber: item.lineNumber,
             githubCommentId: existingGithubId,
             githubReviewId: dbExisting?.githubReviewId ?? null,
-            bodyHash: item.bodyHash,
+            bodyHash:
+              preserveRicherRetryEvidence && liveBodyHash
+                ? liveBodyHash
+                : item.bodyHash,
             status: "ACTIVE",
             reviewResultId: params.reviewResultId
           });
@@ -837,16 +1264,53 @@ export async function publishPullRequestReview(
             params.repo,
             params.pullNumber
           );
-        const refreshedByKey = new Map<string, string>();
-        for (const rc of refreshedComments) {
+        const safeRefreshedComments = Array.isArray(refreshedComments)
+          ? refreshedComments.filter(
+              (c): c is GitHubPullRequestReviewComment =>
+                Boolean(c) &&
+                typeof c === "object" &&
+                isNonEmptyCommentId(c.id) &&
+                typeof c.body === "string"
+            )
+          : [];
+        const toCreateKeys = new Set(toCreate.map((c) => c.commentKey));
+        const preExistingIds = new Set(safeLiveInlineComments.map((c) => c.id));
+        const refreshedByKey = new Map<string, { id: string; isNew: boolean }>();
+
+        for (const rc of safeRefreshedComments) {
           const marker = extractInlineMarkerKey(rc.body);
-          if (marker.key) {
-            refreshedByKey.set(marker.key, rc.id);
+          if (!marker.key || !toCreateKeys.has(marker.key)) {
+            continue;
+          }
+
+          const dbId = dbInlineByKey.get(marker.key)?.githubCommentId;
+          const isDbConfirmed = isNonEmptyCommentId(dbId) && dbId === rc.id;
+          if (!isDbConfirmed) {
+            const botIdentity = await getAuthenticatedBotIdentity();
+            if (!isVerifiedBotComment(rc, botIdentity)) {
+              params.logger?.warn?.(
+                {
+                  pullNumber: params.pullNumber,
+                  commentKey: marker.key,
+                  githubCommentId: rc.id,
+                  userLogin: rc.userLogin ?? null,
+                  userType: rc.userType ?? null
+                },
+                "Ignored unverified inline marker comment during post-review reconciliation."
+              );
+              continue;
+            }
+          }
+
+          const isNew = !preExistingIds.has(rc.id);
+          const prev = refreshedByKey.get(marker.key);
+          if (!prev || isNew || !prev.isNew) {
+            refreshedByKey.set(marker.key, { id: rc.id, isNew });
           }
         }
 
         for (const item of toCreate) {
-          const commentId = refreshedByKey.get(item.commentKey) ?? null;
+          const commentId = refreshedByKey.get(item.commentKey)?.id ?? null;
           await params.persistence.prComments.upsertComment({
             installationId: params.installationId,
             repositoryId: params.repositoryId,

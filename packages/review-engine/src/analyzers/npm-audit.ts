@@ -51,6 +51,8 @@ export interface NpmAuditConfig {
   executable?: string | undefined;
   timeoutMs?: number | undefined;
   offline?: boolean | undefined;
+  /** Absolute host/runner directory containing a pre-fetched npm cache/advisory store (mounted read-only at /npm-cache). */
+  offlineCacheDir?: string | undefined;
   runner?: CommandRunner | undefined;
 }
 
@@ -215,6 +217,19 @@ export async function runNpmAuditAnalyzer(
   const executable =
     config?.executable ?? (process.platform === "win32" ? "npm.cmd" : "npm");
   const timeoutMs = Math.max(500, config?.timeoutMs ?? 15000);
+  const offlineCacheDir = config?.offlineCacheDir?.trim() || undefined;
+  const offline = config?.offline ?? true;
+
+  if (!config?.runner && !offlineCacheDir) {
+    return {
+      analyzer: "npm-audit",
+      status: "unavailable",
+      findings: [],
+      reason:
+        "npm audit runs with --network none and requires a pre-fetched offline cache directory via REVIEW_NPM_CACHE_DIR.",
+      durationMs: Date.now() - startMs
+    };
+  }
 
   // Copy ONLY manifest & lockfile so no .npmrc credentials or code files are exposed.
   const isolatedFiles: Record<string, string> = {
@@ -224,7 +239,7 @@ export async function runNpmAuditAnalyzer(
 
   return withTempWorkspace(isolatedFiles, async (workspaceDir) => {
     const args = ["audit", "--json", "--ignore-scripts"];
-    if (config?.offline) {
+    if (offline) {
       args.push("--offline");
     }
 
@@ -232,7 +247,17 @@ export async function runNpmAuditAnalyzer(
       command: executable,
       args,
       cwd: workspaceDir,
-      timeoutMs
+      timeoutMs,
+      ...(offlineCacheDir
+        ? {
+            offlineDataMounts: [
+              { source: offlineCacheDir, target: "/npm-cache" as const }
+            ],
+            extraEnv: {
+              NPM_CONFIG_CACHE: "/npm-cache"
+            }
+          }
+        : {})
     });
 
     if (res.notFound) {
@@ -252,6 +277,18 @@ export async function runNpmAuditAnalyzer(
         status: "error",
         findings: [],
         reason: `npm audit timed out after ${timeoutMs}ms.`,
+        durationMs: Date.now() - startMs
+      };
+    }
+
+    if (res.exitCode === null) {
+      return {
+        analyzer: "npm-audit",
+        status: "error",
+        findings: [],
+        reason:
+          res.errorMessage ??
+          "npm audit failed to execute without an exit code.",
         durationMs: Date.now() - startMs
       };
     }

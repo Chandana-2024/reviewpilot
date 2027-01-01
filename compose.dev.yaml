@@ -1,0 +1,36 @@
+# Local development Compose override for ReviewPilot AI.
+# Usage (never modifies .env or weakens production compose.yaml):
+#   $env:POSTGRES_PASSWORD = "reviewpilot-local-dev-only"
+#   docker compose -f compose.yaml -f compose.dev.yaml up -d --build
+# Note: Docker Compose interpolates required variables in compose.yaml before merging
+# overrides, so POSTGRES_PASSWORD must still be provided via env or --env-file.
+# With the optional background worker (local Docker socket required for external scanners):
+#   docker compose -f compose.yaml -f compose.dev.yaml --profile github up -d --build
+#
+# Do NOT use this override in production. Production deployments must use compose.yaml
+# alone so NODE_ENV=production and apps/api/src/auth/security-config.ts fail closed.
+
+services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-reviewpilot-local-dev-only}
+
+  migrate:
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://reviewpilot:${POSTGRES_PASSWORD:-reviewpilot-local-dev-only}@postgres:5432/reviewpilot?schema=public}
+
+  api:
+    environment:
+      NODE_ENV: development
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:8080}
+      REVIEW_AUTH_REQUIRED: ${REVIEW_AUTH_REQUIRED:-false}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://reviewpilot:${POSTGRES_PASSWORD:-reviewpilot-local-dev-only}@postgres:5432/reviewpilot?schema=public}
+      GITHUB_OAUTH_CALLBACK_URL: ${GITHUB_OAUTH_CALLBACK_URL:-http://localhost:8080/api/auth/github/callback}
+
+  worker:
+    environment:
+      NODE_ENV: development
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:8080}
+      REVIEW_AUTH_REQUIRED: ${REVIEW_AUTH_REQUIRED:-false}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://reviewpilot:${POSTGRES_PASSWORD:-reviewpilot-local-dev-only}@postgres:5432/reviewpilot?schema=public}
+      GITHUB_OAUTH_CALLBACK_URL: ${GITHUB_OAUTH_CALLBACK_URL:-http://localhost:8080/api/auth/github/callback}

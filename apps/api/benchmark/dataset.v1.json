@@ -1,0 +1,416 @@
+{
+  "datasetVersion": "1.0.0",
+  "description": "Curated, reproducible ReviewPilot AI benchmark dataset covering JavaScript, TypeScript, Node.js, React, backend vulnerabilities, logic errors, performance issues, code quality, false-positive traps, and safe code examples.",
+  "cases": [
+    {
+      "id": "js-sec-eval-01",
+      "language": "javascript",
+      "category": "security",
+      "filename": "src/calc.js",
+      "code": "export function runFormula(expr) {\n  return eval(expr);\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "js-sec-eval-01-f1",
+          "ruleHints": ["SEC-DYNAMIC-EVAL", "eval"],
+          "expectedSeverity": "Critical",
+          "affectedLines": [2],
+          "lineTolerance": 1,
+          "expectedExplanation": "Dynamic eval() executes arbitrary attacker-controlled code.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "js-sec-new-function-01",
+      "language": "javascript",
+      "category": "security",
+      "filename": "src/dynamic.js",
+      "code": "export function compileRule(body) {\n  return new Function('ctx', body);\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "js-sec-new-function-01-f1",
+          "ruleHints": ["SEC-FUNCTION-CONSTRUCTOR", "Function", "eval"],
+          "expectedSeverity": "Critical",
+          "affectedLines": [2],
+          "lineTolerance": 1,
+          "expectedExplanation": "new Function() compiles and executes arbitrary JavaScript strings.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "js-sec-innerhtml-01",
+      "language": "javascript",
+      "category": "security",
+      "filename": "src/render.js",
+      "code": "export function showGreeting(el, name) {\n  el.innerHTML = 'Hello ' + name;\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "js-sec-innerhtml-01-f1",
+          "ruleHints": ["SEC-INNER-HTML", "innerHTML", "xss"],
+          "expectedSeverity": "High",
+          "affectedLines": [2],
+          "lineTolerance": 1,
+          "expectedExplanation": "Assigning untrusted input to innerHTML enables cross-site scripting (XSS).",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "js-sec-unsafe-regex-01",
+      "language": "javascript",
+      "category": "security",
+      "filename": "src/validate.js",
+      "code": "export function checkEmail(input) {\n  const pattern = /^([a-zA-Z0-9]+)+@example\\.com$/;\n  return pattern.test(input);\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "js-sec-unsafe-regex-01-f1",
+          "ruleHints": ["detect-unsafe-regex", "regex", "redos"],
+          "expectedSeverity": "Medium",
+          "affectedLines": [2],
+          "lineTolerance": 1,
+          "expectedExplanation": "Nested quantifier regex is vulnerable to catastrophic backtracking (ReDoS).",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "js-qual-unused-01",
+      "language": "javascript",
+      "category": "quality",
+      "filename": "src/math.js",
+      "code": "export function double(n) {\n  const temp = 42;\n  return n * 2;\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "js-qual-unused-01-f1",
+          "ruleHints": ["no-unused-vars", "unused"],
+          "expectedSeverity": "Low",
+          "affectedLines": [2],
+          "lineTolerance": 1,
+          "expectedExplanation": "Declared variable 'temp' is never used.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "js-logic-missing-await-01",
+      "language": "javascript",
+      "category": "logic",
+      "filename": "src/orders.js",
+      "code": "export async function saveOrder(repo, order) {\n  const saved = repo.insert(order);\n  if (!saved.id) {\n    throw new Error('Insert failed');\n  }\n  return saved;\n}\n",
+      "deterministicSupported": false,
+      "notes": "Semantic/async bug requiring type info or AI review; deterministic rules without project types may miss it.",
+      "expectedFindings": [
+        {
+          "id": "js-logic-missing-await-01-f1",
+          "ruleHints": ["await", "promise", "logic"],
+          "expectedSeverity": "High",
+          "affectedLines": [2, 3],
+          "lineTolerance": 1,
+          "expectedExplanation": "Async repo.insert(order) is likely missing await, so saved.id checks a Promise object instead of the record.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "js-perf-nested-lookup-01",
+      "language": "javascript",
+      "category": "performance",
+      "filename": "src/match.js",
+      "code": "export function findCommonIds(a, b) {\n  const out = [];\n  for (const x of a) {\n    if (b.includes(x)) {\n      out.push(x);\n    }\n  }\n  return out;\n}\n",
+      "deterministicSupported": false,
+      "notes": "O(n*m) lookup performance issue targeting AI/semantic review.",
+      "expectedFindings": [
+        {
+          "id": "js-perf-nested-lookup-01-f1",
+          "ruleHints": ["performance", "complexity", "set"],
+          "expectedSeverity": "Low",
+          "affectedLines": [3, 4],
+          "lineTolerance": 1,
+          "expectedExplanation": "Repeated Array.includes() inside a loop causes O(n*m) time complexity; use a Set.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "node-sec-child-exec-01",
+      "language": "nodejs",
+      "category": "security",
+      "filename": "src/convert.ts",
+      "code": "import { exec } from 'node:child_process';\n\nexport function runImageTool(filename: string): Promise<string> {\n  return new Promise((resolve, reject) => {\n    exec(`convert ${filename} out.png`, (err, stdout) => {\n      if (err) reject(err);\n      else resolve(stdout);\n    });\n  });\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "node-sec-child-exec-01-f1",
+          "ruleHints": ["SEC-CMD", "detect-child-process", "exec", "command"],
+          "expectedSeverity": "Critical",
+          "affectedLines": [5],
+          "lineTolerance": 1,
+          "expectedExplanation": "Passing interpolated user input into child_process.exec enables command injection.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "node-sec-hardcoded-secret-01",
+      "language": "nodejs",
+      "category": "security",
+      "filename": "src/config.ts",
+      "code": "export const apiConfig = {\n  endpoint: 'https://api.example.com',\n  apiKey: 'sk-1234567890abcdefghijklmnop'\n};\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "node-sec-hardcoded-secret-01-f1",
+          "ruleHints": ["SEC-SECRET", "secret", "hardcoded"],
+          "expectedSeverity": "Critical",
+          "affectedLines": [3],
+          "lineTolerance": 1,
+          "expectedExplanation": "Hardcoded API key committed in source code.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "node-sec-sqli-01",
+      "language": "nodejs",
+      "category": "security",
+      "filename": "src/users.ts",
+      "code": "export async function getUser(db: { query: (sql: string) => Promise<unknown> }, userId: string) {\n  return db.query(`SELECT * FROM users WHERE id = '${userId}'`);\n}\n",
+      "deterministicSupported": false,
+      "notes": "SQL string interpolation without parameterized query; targeted by AI/Semgrep rules.",
+      "expectedFindings": [
+        {
+          "id": "node-sec-sqli-01-f1",
+          "ruleHints": ["SQL", "injection", "SEC-SQL"],
+          "expectedSeverity": "Critical",
+          "affectedLines": [2],
+          "lineTolerance": 1,
+          "expectedExplanation": "User input interpolated directly into a SQL query enables SQL injection.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "node-sec-path-traversal-01",
+      "language": "nodejs",
+      "category": "security",
+      "filename": "src/files.ts",
+      "code": "import { readFileSync } from 'node:fs';\nimport path from 'node:path';\n\nexport function readUpload(name: string): string {\n  const fullPath = path.join('/uploads', name);\n  return readFileSync(fullPath, 'utf8');\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "node-sec-path-traversal-01-f1",
+          "ruleHints": ["detect-non-literal-fs-filename", "traversal", "fs"],
+          "expectedSeverity": "High",
+          "affectedLines": [6],
+          "lineTolerance": 2,
+          "expectedExplanation": "Reading a file path built from unvalidated input risks path traversal.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "node-perf-sync-fs-01",
+      "language": "nodejs",
+      "category": "performance",
+      "filename": "src/handler.ts",
+      "code": "import { readFileSync } from 'node:fs';\n\nexport function handleRequest(_req: unknown, res: { end: (body: string) => void }) {\n  const data = readFileSync('/etc/app/template.html', 'utf8');\n  res.end(data);\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "node-perf-sync-fs-01-f1",
+          "ruleHints": ["detect-non-literal-fs-filename", "sync", "blocking", "performance"],
+          "expectedSeverity": "Medium",
+          "affectedLines": [4],
+          "lineTolerance": 1,
+          "expectedExplanation": "Synchronous readFileSync inside a request handler blocks the Node.js event loop.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "ts-sec-eval-01",
+      "language": "typescript",
+      "category": "security",
+      "filename": "src/expr.ts",
+      "code": "export function evaluate(source: string): unknown {\n  return eval(source);\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "ts-sec-eval-01-f1",
+          "ruleHints": ["SEC-DYNAMIC-EVAL", "eval"],
+          "expectedSeverity": "Critical",
+          "affectedLines": [2],
+          "lineTolerance": 1,
+          "expectedExplanation": "eval() on untrusted TypeScript string input allows arbitrary code execution.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "ts-qual-any-unused-01",
+      "language": "typescript",
+      "category": "quality",
+      "filename": "src/parser.ts",
+      "code": "export function parseCount(raw: string): number {\n  const debugFlag = true;\n  return Number.parseInt(raw, 10);\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "ts-qual-any-unused-01-f1",
+          "ruleHints": ["no-unused-vars", "unused"],
+          "expectedSeverity": "Low",
+          "affectedLines": [2],
+          "lineTolerance": 1,
+          "expectedExplanation": "Unused variable 'debugFlag' adds dead code.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "ts-logic-off-by-one-01",
+      "language": "typescript",
+      "category": "logic",
+      "filename": "src/slice.ts",
+      "code": "export function sumAll(values: number[]): number {\n  let total = 0;\n  for (let i = 0; i <= values.length; i += 1) {\n    total += values[i]!;\n  }\n  return total;\n}\n",
+      "deterministicSupported": false,
+      "notes": "Off-by-one loop bound produces NaN; targeted by AI/semantic review.",
+      "expectedFindings": [
+        {
+          "id": "ts-logic-off-by-one-01-f1",
+          "ruleHints": ["off-by-one", "bounds", "length", "logic"],
+          "expectedSeverity": "High",
+          "affectedLines": [3, 4],
+          "lineTolerance": 1,
+          "expectedExplanation": "Loop condition i <= values.length reads undefined past the end of the array and corrupts total to NaN.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "react-qual-hooks-conditional-01",
+      "language": "react",
+      "category": "quality",
+      "filename": "src/Profile.tsx",
+      "code": "import { useState } from 'react';\n\nexport function Profile({ show }: { show: boolean }) {\n  if (show) {\n    const [name] = useState('Alice');\n    return <div>{name}</div>;\n  }\n  return null;\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "react-qual-hooks-conditional-01-f1",
+          "ruleHints": ["rules-of-hooks", "hook"],
+          "expectedSeverity": "High",
+          "affectedLines": [5],
+          "lineTolerance": 1,
+          "expectedExplanation": "React Hook useState is called conditionally, violating the Rules of Hooks.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "react-sec-dangerously-set-html-01",
+      "language": "react",
+      "category": "security",
+      "filename": "src/Comment.tsx",
+      "code": "export function Comment({ html }: { html: string }) {\n  return <div dangerouslySetInnerHTML={{ __html: html }} />;\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "react-sec-dangerously-set-html-01-f1",
+          "ruleHints": ["dangerouslySetInnerHTML", "xss", "SEC-"],
+          "expectedSeverity": "High",
+          "affectedLines": [2],
+          "lineTolerance": 1,
+          "expectedExplanation": "dangerouslySetInnerHTML with unsanitized HTML exposes the component to XSS.",
+          "shouldReport": true
+        }
+      ]
+    },
+    {
+      "id": "react-safe-component-01",
+      "language": "react",
+      "category": "safe",
+      "filename": "src/Greeting.tsx",
+      "code": "export function Greeting({ name }: { name: string }) {\n  return <p>Hello, {name}</p>;\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": []
+    },
+    {
+      "id": "js-fp-trap-comment-eval-01",
+      "language": "javascript",
+      "category": "false_positive_trap",
+      "filename": "src/docs.js",
+      "code": "// Never use eval(userInput) in production code.\nexport function parseNumber(raw) {\n  return Number(raw);\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "js-fp-trap-comment-eval-01-trap",
+          "ruleHints": ["SEC-DYNAMIC-EVAL", "eval"],
+          "expectedSeverity": "Critical",
+          "affectedLines": [1],
+          "lineTolerance": 0,
+          "expectedExplanation": "eval() appears only in a comment and must NOT be reported.",
+          "shouldReport": false
+        }
+      ]
+    },
+    {
+      "id": "node-fp-trap-safe-sql-01",
+      "language": "nodejs",
+      "category": "false_positive_trap",
+      "filename": "src/safe-users.ts",
+      "code": "export async function findUser(db: { query: (sql: string, params: string[]) => Promise<unknown> }, userId: string) {\n  return db.query('SELECT id, name FROM users WHERE id = $1', [userId]);\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": [
+        {
+          "id": "node-fp-trap-safe-sql-01-trap",
+          "ruleHints": ["SQL", "injection"],
+          "expectedSeverity": "Critical",
+          "affectedLines": [2],
+          "lineTolerance": 0,
+          "expectedExplanation": "Parameterized SQL query ($1) is safe and must NOT be flagged as SQL injection.",
+          "shouldReport": false
+        }
+      ]
+    },
+    {
+      "id": "ts-fp-trap-safe-textcontent-01",
+      "language": "typescript",
+      "category": "false_positive_trap",
+      "filename": "src/safe-dom.ts",
+      "code": "export function setMessage(el: HTMLElement, text: string): void {\n  el.textContent = text;\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": []
+    },
+    {
+      "id": "js-safe-pure-helper-01",
+      "language": "javascript",
+      "category": "safe",
+      "filename": "src/format.js",
+      "code": "export function clamp(value, min, max) {\n  if (value < min) return min;\n  if (value > max) return max;\n  return value;\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": []
+    },
+    {
+      "id": "ts-safe-typed-service-01",
+      "language": "typescript",
+      "category": "safe",
+      "filename": "src/totals.ts",
+      "code": "export interface LineItem {\n  priceCents: number;\n  quantity: number;\n}\n\nexport function calculateTotalCents(items: readonly LineItem[]): number {\n  return items.reduce((sum, item) => sum + item.priceCents * item.quantity, 0);\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": []
+    },
+    {
+      "id": "node-safe-env-secret-01",
+      "language": "nodejs",
+      "category": "safe",
+      "filename": "src/env.ts",
+      "code": "export function getApiEndpoint(env: Record<string, string | undefined>): string {\n  const endpoint = env.PUBLIC_API_URL?.trim();\n  if (!endpoint) {\n    throw new Error('PUBLIC_API_URL is required.');\n  }\n  return endpoint;\n}\n",
+      "deterministicSupported": true,
+      "expectedFindings": []
+    }
+  ]
+}

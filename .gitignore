@@ -1,10 +1,8 @@
 node_modules/
 dist/
 coverage/
+benchmark-reports/
 .env
 .env.*
 !.env.example
 .DS_Store
-.env
-.env.*
-!.env.example

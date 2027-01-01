@@ -93,6 +93,15 @@ function clampScore(value: number): number {
   return Math.max(0, Math.min(100, Math.round(value)));
 }
 
+function isValidMetricScore(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= 100
+  );
+}
+
 /**
  * Map a finding deterministically to its primary Code Strength dimension.
  */
@@ -183,10 +192,10 @@ function computeFindingPenalty(finding: Finding): number {
 /**
  * Calculate the 7-dimension Code Strength Score (0-100).
  *
- * Dimensions without real measurements (Testing, Performance, and full Type Safety
- * unless explicitly supplied in `options.metrics`) are marked `"unavailable"` with
- * `score: null` and excluded from the weighted denominator so unmeasured dimensions
- * never receive fabricated perfect scores.
+ * Dimensions without real measurements (Reliability, Testing, Performance, and full
+ * Type Safety unless explicitly supplied with valid data in `options.metrics`) are marked
+ * `"unavailable"` with `score: null` and excluded from the weighted denominator so
+ * unmeasured dimensions never receive fabricated perfect scores.
  */
 export function calculateCodeStrength(
   findings: Finding[],
@@ -279,7 +288,8 @@ export function calculateCodeStrength(
 
     if (id === "performance") {
       const p = metrics?.performance;
-      if (!p?.measured) {
+      if (!p?.measured || !isValidMetricScore(p.score)) {
+        const invalidClaim = p?.measured === true;
         dimensions.performance = {
           id,
           label: def.label,
@@ -288,13 +298,14 @@ export function calculateCodeStrength(
           status: "unavailable",
           penalty,
           findingCount,
-          reason:
-            findingCount > 0
+          reason: invalidClaim
+            ? "Performance was marked measured without a valid score (0-100); marked unavailable."
+            : findingCount > 0
               ? `No performance measurement ran; ${findingCount} performance-tagged finding(s) recorded without fabricating a benchmark score.`
               : "Performance profiling and complexity measurements are unavailable."
         };
       } else {
-        const base = p.score !== undefined ? clampScore(p.score) : 100;
+        const base = clampScore(p.score);
         dimensions.performance = {
           id,
           label: def.label,
@@ -342,21 +353,38 @@ export function calculateCodeStrength(
 
     if (id === "reliability") {
       const rel = metrics?.reliability;
-      const base =
-        rel?.measured && rel.score !== undefined ? clampScore(rel.score) : 100;
-      dimensions.reliability = {
-        id,
-        label: def.label,
-        weight: def.weight,
-        score: clampScore(base - penalty),
-        status: "measured",
-        penalty,
-        findingCount,
-        reason:
-          findingCount === 0
-            ? "No reliability issues detected by enabled static/AI checks."
-            : `${findingCount} reliability finding(s) reduced score by ${penalty} point(s).`
-      };
+      if (!rel?.measured || !isValidMetricScore(rel.score)) {
+        const invalidClaim = rel?.measured === true;
+        dimensions.reliability = {
+          id,
+          label: def.label,
+          weight: def.weight,
+          score: null,
+          status: "unavailable",
+          penalty,
+          findingCount,
+          reason: invalidClaim
+            ? "Reliability was marked measured without a valid score (0-100); marked unavailable."
+            : findingCount > 0
+              ? `No reliability measurement ran; ${findingCount} reliability-tagged finding(s) recorded without fabricating a baseline score.`
+              : "Reliability metrics are unavailable."
+        };
+      } else {
+        const base = clampScore(rel.score);
+        dimensions.reliability = {
+          id,
+          label: def.label,
+          weight: def.weight,
+          score: clampScore(base - penalty),
+          status: "measured",
+          penalty,
+          findingCount,
+          reason:
+            findingCount === 0
+              ? "Measured from provided reliability metrics."
+              : `Measured from reliability metrics minus ${penalty} penalty point(s).`
+        };
+      }
       continue;
     }
 

@@ -56,6 +56,29 @@ enum PrCommentStatus {
   FAILED
 }
 
+enum FindingVerificationStatus {
+  VERIFIED
+  REJECTED
+  UNCERTAIN
+  UNAVAILABLE
+}
+
+enum FindingFeedbackState {
+  PENDING
+  ACCEPTED
+  DISMISSED
+  FALSE_POSITIVE
+  RESOLVED
+}
+
+enum FindingFeedbackVerdict {
+  HELPFUL
+  NOT_HELPFUL
+  CORRECT
+  INCORRECT
+  FALSE_POSITIVE
+}
+
 model Installation {
   id             String             @id @default(cuid())
   installationId Int                @unique
@@ -116,6 +139,7 @@ model ReviewJob {
   installation        Installation?   @relation(fields: [installationRefId], references: [id], onDelete: SetNull)
   outboxEvents        OutboxEvent[]
   reviewResult        ReviewResult?
+  usageRecord         ReviewUsageRecord?
 
   @@index([installationId, repositoryId, pullRequestNumber])
   @@index([installationId, repositoryId, pullRequestNumber, createdAt, sequence, id])
@@ -169,6 +193,18 @@ model ReviewResult {
   publicationErrorCode      String?
   publicationLockOwner      String?
   publicationLeaseExpiresAt DateTime?
+  dimensionScores           Json?
+  limitedConfidence         Json?
+  reviewStatus              String              @default("COMPLETED")
+  completedAt               DateTime?
+  llmProvider               String?
+  llmDetectorModel          String?
+  llmVerifierModel          String?
+  reviewDurationMs          Int?
+  inputTokens               Int?
+  outputTokens              Int?
+  totalTokens               Int?
+  estimatedCostUsd          Float?
   createdAt                 DateTime            @default(now())
   updatedAt                 DateTime            @updatedAt
 
@@ -176,33 +212,117 @@ model ReviewResult {
   findings  ReviewFinding[]
   comments  PullRequestComment[]
 
+  @@index([installationId, repositoryId, createdAt])
   @@index([repositoryId, pullRequestNumber, createdAt])
   @@index([headSha])
   @@index([publicationStatus, publicationLeaseExpiresAt])
 }
 
 model ReviewFinding {
-  id             String       @id @default(cuid())
-  reviewResultId String
-  findingKey     String
-  ruleId         String
-  severity       String
-  confidence     Float?
-  filePath       String
-  lineNumber     Int
-  title          String
-  description    String
-  recommendation String
-  source         String
-  category       String?
-  analyzer       String?
-  createdAt      DateTime     @default(now())
+  id                   String                     @id @default(cuid())
+  reviewResultId       String
+  findingKey           String
+  ruleId               String
+  severity             String
+  confidence           Float?
+  filePath             String
+  lineNumber           Int
+  startLine            Int?
+  endLine              Int?
+  title                String
+  description          String
+  recommendation       String
+  evidence             String?
+  suggestedReplacement String?
+  source               String
+  category             String?
+  analyzer             String?
+  model                String?
+  promptVersion        String?
+  verificationStatus   FindingVerificationStatus?
+  feedbackState        FindingFeedbackState       @default(PENDING)
+  createdAt            DateTime                   @default(now())
 
-  reviewResult ReviewResult @relation(fields: [reviewResultId], references: [id], onDelete: Cascade)
+  reviewResult ReviewResult      @relation(fields: [reviewResultId], references: [id], onDelete: Cascade)
+  feedbacks    FindingFeedback[]
 
   @@unique([reviewResultId, findingKey])
   @@index([reviewResultId, severity])
+  @@index([reviewResultId, feedbackState])
   @@index([filePath, lineNumber])
+}
+
+model FindingFeedback {
+  id                String                 @id @default(cuid())
+  reviewFindingId   String
+  installationId    Int
+  repositoryId      Int
+  pullRequestNumber Int
+  githubUserId      String
+  githubLogin       String
+  verdict           FindingFeedbackVerdict
+  explanation       String?
+  createdAt         DateTime               @default(now())
+  updatedAt         DateTime               @updatedAt
+
+  reviewFinding ReviewFinding @relation(fields: [reviewFindingId], references: [id], onDelete: Cascade)
+
+  @@unique([reviewFindingId, githubUserId])
+  @@index([installationId, repositoryId])
+  @@index([reviewFindingId, verdict])
+  @@index([githubUserId])
+}
+
+model RepositorySettings {
+  id                 String   @id @default(cuid())
+  installationId     Int
+  repositoryId       Int
+  repositoryOwner    String
+  repositoryName     String
+  autoReviewEnabled  Boolean  @default(true)
+  minSeverity        String   @default("Low")
+  minConfidence      Float    @default(0.5)
+  maxComments        Int      @default(25)
+  reviewMode         String   @default("changed-lines")
+  enableTypeCheck    Boolean  @default(true)
+  enableAstContext   Boolean  @default(true)
+  enableSemgrep      Boolean  @default(false)
+  enableGitleaks     Boolean  @default(false)
+  enableNpmAudit     Boolean  @default(false)
+  enableOsvScanner   Boolean  @default(false)
+  ignorePatterns     Json     @default("[]")
+  includePatterns    Json     @default("[]")
+  customInstructions String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@unique([installationId, repositoryId])
+  @@index([installationId])
+  @@index([repositoryId])
+}
+
+model ReviewUsageRecord {
+  id                String   @id @default(cuid())
+  reviewJobId       String   @unique
+  installationId    Int
+  repositoryId      Int
+  pullRequestNumber Int
+  reviewStatus      String
+  llmProvider       String?
+  llmDetectorModel  String?
+  llmVerifierModel  String?
+  inputTokens       Int?
+  outputTokens      Int?
+  totalTokens       Int?
+  estimatedCostUsd  Float?
+  reviewDurationMs  Int?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  reviewJob ReviewJob @relation(fields: [reviewJobId], references: [id], onDelete: Cascade)
+
+  @@index([installationId, repositoryId, createdAt])
+  @@index([reviewStatus, createdAt])
 }
 
 model PullRequestComment {

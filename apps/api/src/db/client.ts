@@ -56,6 +56,23 @@ export interface PrismaClientLike {
     createMany(args: unknown): Promise<{ count: number }>;
     deleteMany(args: unknown): Promise<{ count: number }>;
     findMany(args: unknown): Promise<unknown[]>;
+    findUnique?(args: unknown): Promise<unknown>;
+    update?(args: unknown): Promise<unknown>;
+  };
+  findingFeedback?: {
+    create(args: unknown): Promise<unknown>;
+    findMany(args: unknown): Promise<unknown[]>;
+    findUnique(args: unknown): Promise<unknown>;
+  };
+  repositorySettings?: {
+    findUnique(args: unknown): Promise<unknown>;
+    upsert(args: unknown): Promise<unknown>;
+    findMany?(args: unknown): Promise<unknown[]>;
+  };
+  reviewUsageRecord?: {
+    upsert(args: unknown): Promise<unknown>;
+    findUnique(args: unknown): Promise<unknown>;
+    findMany(args: unknown): Promise<unknown[]>;
   };
   pullRequestComment?: {
     upsert(args: unknown): Promise<unknown>;

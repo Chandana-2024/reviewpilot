@@ -14,7 +14,11 @@ import {
   runSemgrepAnalyzer,
   type SemgrepConfig
 } from "../analyzers/semgrep.js";
-import type { AnalyzerStatusState } from "../analyzers/types.js";
+import type {
+  AnalyzerRunResult,
+  AnalyzerStatusState,
+  ExternalAnalyzerName
+} from "../analyzers/types.js";
 import {
   filterFindingsByConfidence,
   type UnknownConfidencePolicy
@@ -44,15 +48,57 @@ import type {
 } from "../diff/types.js";
 import { collectDeterministicFindings } from "../index.js";
 import { applyCommentCap } from "../limits.js";
-import { calculatePrRisk, type PrRiskAssessment } from "../risk.js";
+import {
+  assessLimitedConfidence,
+  calculatePrRisk,
+  type PrRiskAssessment
+} from "../risk.js";
 import { calculateCodeStrength, type CodeStrengthScore } from "../scoring.js";
 import type {
   Finding,
   FindingPresentationStats,
+  LimitedConfidenceNotice,
   PrRiskLevel
 } from "../types.js";
 
 const JS_TS_REGEX = /\.(?:[cm]?[jt]sx?)$/i;
+const DEPENDENCY_MANIFEST_BASENAMES = new Set([
+  "package.json",
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "yarn.lock",
+  "pnpm-lock.yaml"
+]);
+const IGNORED_DEPENDENCY_DIR_REGEX =
+  /(?:^|\/)(?:node_modules|dist|build|coverage|\.next|generated|vendor)\//i;
+
+function isDependencyManifestOrLockfile(normPath: string): boolean {
+  if (IGNORED_DEPENDENCY_DIR_REGEX.test(normPath)) {
+    return false;
+  }
+  const baseName = normPath.split("/").pop() ?? "";
+  return DEPENDENCY_MANIFEST_BASENAMES.has(baseName);
+}
+
+async function runExternalSafely(
+  analyzer: ExternalAnalyzerName,
+  fn: () => Promise<AnalyzerRunResult>
+): Promise<AnalyzerRunResult> {
+  const startMs = Date.now();
+  try {
+    return await fn();
+  } catch (error) {
+    return {
+      analyzer,
+      status: "error",
+      findings: [],
+      reason: redactSecretsFromError(
+        error instanceof Error ? error.message : String(error)
+      ),
+      durationMs: Date.now() - startMs
+    };
+  }
+}
 
 export interface RepositoryReviewConfig {
   reviewMode?: ReviewMode | undefined;
@@ -81,6 +127,7 @@ export interface RepositoryReviewInput {
   headSha?: string | undefined;
   diff: string;
   files: Readonly<Record<string, string>>;
+  snapshotWarnings?: readonly string[] | undefined;
   config?: RepositoryReviewConfig | undefined;
 }
 
@@ -152,6 +199,7 @@ export interface RepositoryReviewResult {
   prRisk: PrRiskLevel;
   riskAssessment: PrRiskAssessment;
   codeStrength: CodeStrengthScore;
+  limitedConfidence?: LimitedConfidenceNotice | undefined;
   findingStats: FindingPresentationStats;
   aiReviewStatus: "completed" | "skipped" | "unavailable";
   aiReviewMessage: string;
@@ -194,13 +242,7 @@ export async function reviewRepositoryDiff(
       ignorePatterns: cfg?.ignorePatterns,
       includePatterns: cfg?.includePatterns
     });
-    if (
-      filterCheck.included ||
-      norm === "package.json" ||
-      norm === "package-lock.json" ||
-      norm === "yarn.lock" ||
-      norm === "pnpm-lock.yaml"
-    ) {
+    if (filterCheck.included || isDependencyManifestOrLockfile(norm)) {
       filteredScanFiles[norm] = content;
     }
   }
@@ -215,6 +257,9 @@ export async function reviewRepositoryDiff(
   );
 
   const limitations = new Set<string>();
+  for (const snapshotWarning of input.snapshotWarnings ?? []) {
+    limitations.add(snapshotWarning);
+  }
   const analyzerStatuses: AnalyzerStatusSummary[] = [];
   const fileStatuses: FileReviewStatus[] = [];
   const contextSummaries: FileContextSummary[] = [];
@@ -502,7 +547,9 @@ export async function reviewRepositoryDiff(
   const extCfg = cfg?.analyzers;
   const externalRuns = await Promise.all([
     extCfg?.semgrep?.enabled || extCfg?.semgrep?.runner
-      ? runSemgrepAnalyzer(filteredScanFiles, extCfg.semgrep)
+      ? runExternalSafely("semgrep", () =>
+          runSemgrepAnalyzer(filteredScanFiles, extCfg.semgrep)
+        )
       : Promise.resolve({
           analyzer: "semgrep" as const,
           status: "skipped" as const,
@@ -511,7 +558,9 @@ export async function reviewRepositoryDiff(
           durationMs: 0
         }),
     extCfg?.gitleaks?.enabled || extCfg?.gitleaks?.runner
-      ? runGitleaksAnalyzer(filteredScanFiles, extCfg.gitleaks)
+      ? runExternalSafely("gitleaks", () =>
+          runGitleaksAnalyzer(filteredScanFiles, extCfg.gitleaks)
+        )
       : Promise.resolve({
           analyzer: "gitleaks" as const,
           status: "skipped" as const,
@@ -520,7 +569,9 @@ export async function reviewRepositoryDiff(
           durationMs: 0
         }),
     extCfg?.npmAudit?.enabled || extCfg?.npmAudit?.runner
-      ? runNpmAuditAnalyzer(filteredScanFiles, extCfg.npmAudit)
+      ? runExternalSafely("npm-audit", () =>
+          runNpmAuditAnalyzer(filteredScanFiles, extCfg.npmAudit)
+        )
       : Promise.resolve({
           analyzer: "npm-audit" as const,
           status: "skipped" as const,
@@ -529,7 +580,9 @@ export async function reviewRepositoryDiff(
           durationMs: 0
         }),
     extCfg?.osvScanner?.enabled || extCfg?.osvScanner?.runner
-      ? runOsvScannerAnalyzer(filteredScanFiles, extCfg.osvScanner)
+      ? runExternalSafely("osv-scanner", () =>
+          runOsvScannerAnalyzer(filteredScanFiles, extCfg.osvScanner)
+        )
       : Promise.resolve({
           analyzer: "osv-scanner" as const,
           status: "skipped" as const,
@@ -596,12 +649,31 @@ export async function reviewRepositoryDiff(
       tsDiagResult.status === "completed"
         ? {
             typeSafety: {
-              fullTypeCheck: true,
+              fullTypeCheck: tsDiagResult.fullTypeCheck,
               errorCount: tsDiagResult.errorCount
             }
           }
         : undefined
   });
+
+  const limitedConfidence = assessLimitedConfidence({
+    findings: accepted,
+    aiReviewStatus,
+    aiReviewMessage,
+    analyzerStatuses,
+    typeCheckIncompleteReasons:
+      tsDiagResult.status === "completed"
+        ? tsDiagResult.incompleteReasons
+        : tsDiagResult.status === "error"
+          ? ["error"]
+          : [],
+    snapshotWarnings: input.snapshotWarnings,
+    unmeasuredDimensions: codeStrength.unmeasuredDimensions
+  });
+
+  if (limitedConfidence.active) {
+    limitations.add(limitedConfidence.summary);
+  }
 
   const capped = applyCommentCap(accepted, {
     maxComments: cfg?.maxComments
@@ -661,6 +733,7 @@ export async function reviewRepositoryDiff(
     prRisk: riskAssessment.level,
     riskAssessment,
     codeStrength,
+    limitedConfidence,
     findingStats: {
       totalCount: capped.totalCount,
       presentedCount: capped.presentedFindings.length,

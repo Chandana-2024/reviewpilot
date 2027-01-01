@@ -1,0 +1,773 @@
+{
+  "datasetVersion": "1.0.0",
+  "datasetSize": 24,
+  "mode": "deterministic",
+  "isRealLlmEvaluation": false,
+  "modelName": "deterministic-only",
+  "promptVersion": "deterministic-only",
+  "evaluatedAt": "2027-01-01T09:44:34.809Z",
+  "overall": {
+    "truePositives": 12,
+    "falsePositives": 2,
+    "falseNegatives": 5,
+    "trueNegatives": 6,
+    "precision": 0.8571,
+    "recall": 0.7059,
+    "f1": 0.7742,
+    "criticalHighPrecision": 0.8,
+    "falsePositiveRate": 0.25,
+    "falseNegativeRate": 0.2941,
+    "severityAccuracy": 0.25,
+    "lineLocalizationAccuracy": 1,
+    "criticalMissedCount": 1,
+    "criticalExpectedCount": 6,
+    "highExpectedCount": 6,
+    "severityMismatches": [
+      {
+        "caseId": "js-sec-eval-01",
+        "expectedId": "js-sec-eval-01-f1",
+        "ruleId": "SEC-DYNAMIC-EVAL",
+        "expectedSeverity": "Critical",
+        "actualSeverity": "High"
+      },
+      {
+        "caseId": "js-sec-new-function-01",
+        "expectedId": "js-sec-new-function-01-f1",
+        "ruleId": "SEC-DYNAMIC-FUNCTION",
+        "expectedSeverity": "Critical",
+        "actualSeverity": "High"
+      },
+      {
+        "caseId": "js-sec-innerhtml-01",
+        "expectedId": "js-sec-innerhtml-01-f1",
+        "ruleId": "SEC-DOM-INNERHTML",
+        "expectedSeverity": "High",
+        "actualSeverity": "Medium"
+      },
+      {
+        "caseId": "node-sec-child-exec-01",
+        "expectedId": "node-sec-child-exec-01-f1",
+        "ruleId": "ESLINT-security/detect-child-process",
+        "expectedSeverity": "Critical",
+        "actualSeverity": "Medium"
+      },
+      {
+        "caseId": "node-sec-hardcoded-secret-01",
+        "expectedId": "node-sec-hardcoded-secret-01-f1",
+        "ruleId": "SEC-POSSIBLE-HARDCODED-SECRET",
+        "expectedSeverity": "Critical",
+        "actualSeverity": "High"
+      },
+      {
+        "caseId": "node-sec-path-traversal-01",
+        "expectedId": "node-sec-path-traversal-01-f1",
+        "ruleId": "ESLINT-security/detect-non-literal-fs-filename",
+        "expectedSeverity": "High",
+        "actualSeverity": "Medium"
+      },
+      {
+        "caseId": "ts-sec-eval-01",
+        "expectedId": "ts-sec-eval-01-f1",
+        "ruleId": "SEC-DYNAMIC-EVAL",
+        "expectedSeverity": "Critical",
+        "actualSeverity": "High"
+      },
+      {
+        "caseId": "react-qual-hooks-conditional-01",
+        "expectedId": "react-qual-hooks-conditional-01-f1",
+        "ruleId": "ESLINT-@eslint-react/rules-of-hooks",
+        "expectedSeverity": "High",
+        "actualSeverity": "Medium"
+      },
+      {
+        "caseId": "react-sec-dangerously-set-html-01",
+        "expectedId": "react-sec-dangerously-set-html-01-f1",
+        "ruleId": "ESLINT-@eslint-react/dom-no-dangerously-set-innerhtml",
+        "expectedSeverity": "High",
+        "actualSeverity": "Low"
+      }
+    ]
+  },
+  "deterministicSubsetCount": 20,
+  "deterministicSubsetMetrics": {
+    "truePositives": 12,
+    "falsePositives": 2,
+    "falseNegatives": 1,
+    "trueNegatives": 6,
+    "precision": 0.8571,
+    "recall": 0.9231,
+    "f1": 0.8889,
+    "criticalHighPrecision": 0.8,
+    "falsePositiveRate": 0.25,
+    "falseNegativeRate": 0.0769,
+    "severityAccuracy": 0.25,
+    "lineLocalizationAccuracy": 1,
+    "criticalMissedCount": 0,
+    "criticalExpectedCount": 5,
+    "highExpectedCount": 4,
+    "severityMismatches": [
+      {
+        "caseId": "js-sec-eval-01",
+        "expectedId": "js-sec-eval-01-f1",
+        "ruleId": "SEC-DYNAMIC-EVAL",
+        "expectedSeverity": "Critical",
+        "actualSeverity": "High"
+      },
+      {
+        "caseId": "js-sec-new-function-01",
+        "expectedId": "js-sec-new-function-01-f1",
+        "ruleId": "SEC-DYNAMIC-FUNCTION",
+        "expectedSeverity": "Critical",
+        "actualSeverity": "High"
+      },
+      {
+        "caseId": "js-sec-innerhtml-01",
+        "expectedId": "js-sec-innerhtml-01-f1",
+        "ruleId": "SEC-DOM-INNERHTML",
+        "expectedSeverity": "High",
+        "actualSeverity": "Medium"
+      },
+      {
+        "caseId": "node-sec-child-exec-01",
+        "expectedId": "node-sec-child-exec-01-f1",
+        "ruleId": "ESLINT-security/detect-child-process",
+        "expectedSeverity": "Critical",
+        "actualSeverity": "Medium"
+      },
+      {
+        "caseId": "node-sec-hardcoded-secret-01",
+        "expectedId": "node-sec-hardcoded-secret-01-f1",
+        "ruleId": "SEC-POSSIBLE-HARDCODED-SECRET",
+        "expectedSeverity": "Critical",
+        "actualSeverity": "High"
+      },
+      {
+        "caseId": "node-sec-path-traversal-01",
+        "expectedId": "node-sec-path-traversal-01-f1",
+        "ruleId": "ESLINT-security/detect-non-literal-fs-filename",
+        "expectedSeverity": "High",
+        "actualSeverity": "Medium"
+      },
+      {
+        "caseId": "ts-sec-eval-01",
+        "expectedId": "ts-sec-eval-01-f1",
+        "ruleId": "SEC-DYNAMIC-EVAL",
+        "expectedSeverity": "Critical",
+        "actualSeverity": "High"
+      },
+      {
+        "caseId": "react-qual-hooks-conditional-01",
+        "expectedId": "react-qual-hooks-conditional-01-f1",
+        "ruleId": "ESLINT-@eslint-react/rules-of-hooks",
+        "expectedSeverity": "High",
+        "actualSeverity": "Medium"
+      },
+      {
+        "caseId": "react-sec-dangerously-set-html-01",
+        "expectedId": "react-sec-dangerously-set-html-01-f1",
+        "ruleId": "ESLINT-@eslint-react/dom-no-dangerously-set-innerhtml",
+        "expectedSeverity": "High",
+        "actualSeverity": "Low"
+      }
+    ]
+  },
+  "stages": {
+    "detector": {
+      "findingCount": 14,
+      "metrics": {
+        "truePositives": 12,
+        "falsePositives": 2,
+        "falseNegatives": 5,
+        "trueNegatives": 6,
+        "precision": 0.8571,
+        "recall": 0.7059,
+        "f1": 0.7742,
+        "criticalHighPrecision": 0.8,
+        "falsePositiveRate": 0.25,
+        "falseNegativeRate": 0.2941,
+        "severityAccuracy": 0.25,
+        "lineLocalizationAccuracy": 1,
+        "criticalMissedCount": 1,
+        "criticalExpectedCount": 6,
+        "highExpectedCount": 6,
+        "severityMismatches": [
+          {
+            "caseId": "js-sec-eval-01",
+            "expectedId": "js-sec-eval-01-f1",
+            "ruleId": "SEC-DYNAMIC-EVAL",
+            "expectedSeverity": "Critical",
+            "actualSeverity": "High"
+          },
+          {
+            "caseId": "js-sec-new-function-01",
+            "expectedId": "js-sec-new-function-01-f1",
+            "ruleId": "SEC-DYNAMIC-FUNCTION",
+            "expectedSeverity": "Critical",
+            "actualSeverity": "High"
+          },
+          {
+            "caseId": "js-sec-innerhtml-01",
+            "expectedId": "js-sec-innerhtml-01-f1",
+            "ruleId": "SEC-DOM-INNERHTML",
+            "expectedSeverity": "High",
+            "actualSeverity": "Medium"
+          },
+          {
+            "caseId": "node-sec-child-exec-01",
+            "expectedId": "node-sec-child-exec-01-f1",
+            "ruleId": "ESLINT-security/detect-child-process",
+            "expectedSeverity": "Critical",
+            "actualSeverity": "Medium"
+          },
+          {
+            "caseId": "node-sec-hardcoded-secret-01",
+            "expectedId": "node-sec-hardcoded-secret-01-f1",
+            "ruleId": "SEC-POSSIBLE-HARDCODED-SECRET",
+            "expectedSeverity": "Critical",
+            "actualSeverity": "High"
+          },
+          {
+            "caseId": "node-sec-path-traversal-01",
+            "expectedId": "node-sec-path-traversal-01-f1",
+            "ruleId": "ESLINT-security/detect-non-literal-fs-filename",
+            "expectedSeverity": "High",
+            "actualSeverity": "Medium"
+          },
+          {
+            "caseId": "ts-sec-eval-01",
+            "expectedId": "ts-sec-eval-01-f1",
+            "ruleId": "SEC-DYNAMIC-EVAL",
+            "expectedSeverity": "Critical",
+            "actualSeverity": "High"
+          },
+          {
+            "caseId": "react-qual-hooks-conditional-01",
+            "expectedId": "react-qual-hooks-conditional-01-f1",
+            "ruleId": "ESLINT-@eslint-react/rules-of-hooks",
+            "expectedSeverity": "High",
+            "actualSeverity": "Medium"
+          },
+          {
+            "caseId": "react-sec-dangerously-set-html-01",
+            "expectedId": "react-sec-dangerously-set-html-01-f1",
+            "ruleId": "ESLINT-@eslint-react/dom-no-dangerously-set-innerhtml",
+            "expectedSeverity": "High",
+            "actualSeverity": "Low"
+          }
+        ]
+      }
+    },
+    "verifier": {
+      "verifiedCount": 0,
+      "rejectedCount": 0,
+      "uncertainCount": 0,
+      "unavailableCount": 0,
+      "removedFalsePositivesCount": 0,
+      "removedValidFindingsCount": 0,
+      "netImpact": "not_applicable"
+    },
+    "final": {
+      "findingCount": 14,
+      "metrics": {
+        "truePositives": 12,
+        "falsePositives": 2,
+        "falseNegatives": 5,
+        "trueNegatives": 6,
+        "precision": 0.8571,
+        "recall": 0.7059,
+        "f1": 0.7742,
+        "criticalHighPrecision": 0.8,
+        "falsePositiveRate": 0.25,
+        "falseNegativeRate": 0.2941,
+        "severityAccuracy": 0.25,
+        "lineLocalizationAccuracy": 1,
+        "criticalMissedCount": 1,
+        "criticalExpectedCount": 6,
+        "highExpectedCount": 6,
+        "severityMismatches": [
+          {
+            "caseId": "js-sec-eval-01",
+            "expectedId": "js-sec-eval-01-f1",
+            "ruleId": "SEC-DYNAMIC-EVAL",
+            "expectedSeverity": "Critical",
+            "actualSeverity": "High"
+          },
+          {
+            "caseId": "js-sec-new-function-01",
+            "expectedId": "js-sec-new-function-01-f1",
+            "ruleId": "SEC-DYNAMIC-FUNCTION",
+            "expectedSeverity": "Critical",
+            "actualSeverity": "High"
+          },
+          {
+            "caseId": "js-sec-innerhtml-01",
+            "expectedId": "js-sec-innerhtml-01-f1",
+            "ruleId": "SEC-DOM-INNERHTML",
+            "expectedSeverity": "High",
+            "actualSeverity": "Medium"
+          },
+          {
+            "caseId": "node-sec-child-exec-01",
+            "expectedId": "node-sec-child-exec-01-f1",
+            "ruleId": "ESLINT-security/detect-child-process",
+            "expectedSeverity": "Critical",
+            "actualSeverity": "Medium"
+          },
+          {
+            "caseId": "node-sec-hardcoded-secret-01",
+            "expectedId": "node-sec-hardcoded-secret-01-f1",
+            "ruleId": "SEC-POSSIBLE-HARDCODED-SECRET",
+            "expectedSeverity": "Critical",
+            "actualSeverity": "High"
+          },
+          {
+            "caseId": "node-sec-path-traversal-01",
+            "expectedId": "node-sec-path-traversal-01-f1",
+            "ruleId": "ESLINT-security/detect-non-literal-fs-filename",
+            "expectedSeverity": "High",
+            "actualSeverity": "Medium"
+          },
+          {
+            "caseId": "ts-sec-eval-01",
+            "expectedId": "ts-sec-eval-01-f1",
+            "ruleId": "SEC-DYNAMIC-EVAL",
+            "expectedSeverity": "Critical",
+            "actualSeverity": "High"
+          },
+          {
+            "caseId": "react-qual-hooks-conditional-01",
+            "expectedId": "react-qual-hooks-conditional-01-f1",
+            "ruleId": "ESLINT-@eslint-react/rules-of-hooks",
+            "expectedSeverity": "High",
+            "actualSeverity": "Medium"
+          },
+          {
+            "caseId": "react-sec-dangerously-set-html-01",
+            "expectedId": "react-sec-dangerously-set-html-01-f1",
+            "ruleId": "ESLINT-@eslint-react/dom-no-dangerously-set-innerhtml",
+            "expectedSeverity": "High",
+            "actualSeverity": "Low"
+          }
+        ]
+      }
+    }
+  },
+  "byLanguage": {
+    "javascript": {
+      "truePositives": 5,
+      "falsePositives": 1,
+      "falseNegatives": 2,
+      "trueNegatives": 1,
+      "precision": 0.8333,
+      "recall": 0.7143,
+      "f1": 0.7692,
+      "criticalHighPrecision": 0.6667,
+      "falsePositiveRate": 0.5,
+      "falseNegativeRate": 0.2857,
+      "severityAccuracy": 0.4,
+      "lineLocalizationAccuracy": 1,
+      "criticalMissedCount": 0,
+      "criticalExpectedCount": 2,
+      "highExpectedCount": 2,
+      "severityMismatches": [
+        {
+          "caseId": "js-sec-eval-01",
+          "expectedId": "js-sec-eval-01-f1",
+          "ruleId": "SEC-DYNAMIC-EVAL",
+          "expectedSeverity": "Critical",
+          "actualSeverity": "High"
+        },
+        {
+          "caseId": "js-sec-new-function-01",
+          "expectedId": "js-sec-new-function-01-f1",
+          "ruleId": "SEC-DYNAMIC-FUNCTION",
+          "expectedSeverity": "Critical",
+          "actualSeverity": "High"
+        },
+        {
+          "caseId": "js-sec-innerhtml-01",
+          "expectedId": "js-sec-innerhtml-01-f1",
+          "ruleId": "SEC-DOM-INNERHTML",
+          "expectedSeverity": "High",
+          "actualSeverity": "Medium"
+        }
+      ]
+    },
+    "nodejs": {
+      "truePositives": 3,
+      "falsePositives": 0,
+      "falseNegatives": 2,
+      "trueNegatives": 2,
+      "precision": 1,
+      "recall": 0.6,
+      "f1": 0.75,
+      "criticalHighPrecision": 1,
+      "falsePositiveRate": 0,
+      "falseNegativeRate": 0.4,
+      "severityAccuracy": 0,
+      "lineLocalizationAccuracy": 1,
+      "criticalMissedCount": 1,
+      "criticalExpectedCount": 3,
+      "highExpectedCount": 1,
+      "severityMismatches": [
+        {
+          "caseId": "node-sec-child-exec-01",
+          "expectedId": "node-sec-child-exec-01-f1",
+          "ruleId": "ESLINT-security/detect-child-process",
+          "expectedSeverity": "Critical",
+          "actualSeverity": "Medium"
+        },
+        {
+          "caseId": "node-sec-hardcoded-secret-01",
+          "expectedId": "node-sec-hardcoded-secret-01-f1",
+          "ruleId": "SEC-POSSIBLE-HARDCODED-SECRET",
+          "expectedSeverity": "Critical",
+          "actualSeverity": "High"
+        },
+        {
+          "caseId": "node-sec-path-traversal-01",
+          "expectedId": "node-sec-path-traversal-01-f1",
+          "ruleId": "ESLINT-security/detect-non-literal-fs-filename",
+          "expectedSeverity": "High",
+          "actualSeverity": "Medium"
+        }
+      ]
+    },
+    "react": {
+      "truePositives": 2,
+      "falsePositives": 1,
+      "falseNegatives": 0,
+      "trueNegatives": 1,
+      "precision": 0.6667,
+      "recall": 1,
+      "f1": 0.8,
+      "criticalHighPrecision": null,
+      "falsePositiveRate": 0.5,
+      "falseNegativeRate": 0,
+      "severityAccuracy": 0,
+      "lineLocalizationAccuracy": 1,
+      "criticalMissedCount": 0,
+      "criticalExpectedCount": 0,
+      "highExpectedCount": 2,
+      "severityMismatches": [
+        {
+          "caseId": "react-qual-hooks-conditional-01",
+          "expectedId": "react-qual-hooks-conditional-01-f1",
+          "ruleId": "ESLINT-@eslint-react/rules-of-hooks",
+          "expectedSeverity": "High",
+          "actualSeverity": "Medium"
+        },
+        {
+          "caseId": "react-sec-dangerously-set-html-01",
+          "expectedId": "react-sec-dangerously-set-html-01-f1",
+          "ruleId": "ESLINT-@eslint-react/dom-no-dangerously-set-innerhtml",
+          "expectedSeverity": "High",
+          "actualSeverity": "Low"
+        }
+      ]
+    },
+    "typescript": {
+      "truePositives": 2,
+      "falsePositives": 0,
+      "falseNegatives": 1,
+      "trueNegatives": 2,
+      "precision": 1,
+      "recall": 0.6667,
+      "f1": 0.8,
+      "criticalHighPrecision": 1,
+      "falsePositiveRate": 0,
+      "falseNegativeRate": 0.3333,
+      "severityAccuracy": 0.5,
+      "lineLocalizationAccuracy": 1,
+      "criticalMissedCount": 0,
+      "criticalExpectedCount": 1,
+      "highExpectedCount": 1,
+      "severityMismatches": [
+        {
+          "caseId": "ts-sec-eval-01",
+          "expectedId": "ts-sec-eval-01-f1",
+          "ruleId": "SEC-DYNAMIC-EVAL",
+          "expectedSeverity": "Critical",
+          "actualSeverity": "High"
+        }
+      ]
+    }
+  },
+  "byCategory": {
+    "false_positive_trap": {
+      "truePositives": 0,
+      "falsePositives": 1,
+      "falseNegatives": 0,
+      "trueNegatives": 2,
+      "precision": 0,
+      "recall": null,
+      "f1": null,
+      "criticalHighPrecision": 0,
+      "falsePositiveRate": 0.3333,
+      "falseNegativeRate": null,
+      "severityAccuracy": null,
+      "lineLocalizationAccuracy": null,
+      "criticalMissedCount": 0,
+      "criticalExpectedCount": 0,
+      "highExpectedCount": 0,
+      "severityMismatches": []
+    },
+    "logic": {
+      "truePositives": 0,
+      "falsePositives": 0,
+      "falseNegatives": 2,
+      "trueNegatives": 0,
+      "precision": null,
+      "recall": 0,
+      "f1": null,
+      "criticalHighPrecision": null,
+      "falsePositiveRate": null,
+      "falseNegativeRate": 1,
+      "severityAccuracy": null,
+      "lineLocalizationAccuracy": null,
+      "criticalMissedCount": 0,
+      "criticalExpectedCount": 0,
+      "highExpectedCount": 2,
+      "severityMismatches": []
+    },
+    "performance": {
+      "truePositives": 0,
+      "falsePositives": 0,
+      "falseNegatives": 2,
+      "trueNegatives": 0,
+      "precision": null,
+      "recall": 0,
+      "f1": null,
+      "criticalHighPrecision": null,
+      "falsePositiveRate": null,
+      "falseNegativeRate": 1,
+      "severityAccuracy": null,
+      "lineLocalizationAccuracy": null,
+      "criticalMissedCount": 0,
+      "criticalExpectedCount": 0,
+      "highExpectedCount": 0,
+      "severityMismatches": []
+    },
+    "quality": {
+      "truePositives": 3,
+      "falsePositives": 1,
+      "falseNegatives": 0,
+      "trueNegatives": 0,
+      "precision": 0.75,
+      "recall": 1,
+      "f1": 0.8571,
+      "criticalHighPrecision": null,
+      "falsePositiveRate": 1,
+      "falseNegativeRate": 0,
+      "severityAccuracy": 0.6667,
+      "lineLocalizationAccuracy": 1,
+      "criticalMissedCount": 0,
+      "criticalExpectedCount": 0,
+      "highExpectedCount": 1,
+      "severityMismatches": [
+        {
+          "caseId": "react-qual-hooks-conditional-01",
+          "expectedId": "react-qual-hooks-conditional-01-f1",
+          "ruleId": "ESLINT-@eslint-react/rules-of-hooks",
+          "expectedSeverity": "High",
+          "actualSeverity": "Medium"
+        }
+      ]
+    },
+    "safe": {
+      "truePositives": 0,
+      "falsePositives": 0,
+      "falseNegatives": 0,
+      "trueNegatives": 4,
+      "precision": null,
+      "recall": null,
+      "f1": null,
+      "criticalHighPrecision": null,
+      "falsePositiveRate": 0,
+      "falseNegativeRate": null,
+      "severityAccuracy": null,
+      "lineLocalizationAccuracy": null,
+      "criticalMissedCount": 0,
+      "criticalExpectedCount": 0,
+      "highExpectedCount": 0,
+      "severityMismatches": []
+    },
+    "security": {
+      "truePositives": 9,
+      "falsePositives": 0,
+      "falseNegatives": 1,
+      "trueNegatives": 0,
+      "precision": 1,
+      "recall": 0.9,
+      "f1": 0.9474,
+      "criticalHighPrecision": 1,
+      "falsePositiveRate": null,
+      "falseNegativeRate": 0.1,
+      "severityAccuracy": 0.1111,
+      "lineLocalizationAccuracy": 1,
+      "criticalMissedCount": 1,
+      "criticalExpectedCount": 6,
+      "highExpectedCount": 3,
+      "severityMismatches": [
+        {
+          "caseId": "js-sec-eval-01",
+          "expectedId": "js-sec-eval-01-f1",
+          "ruleId": "SEC-DYNAMIC-EVAL",
+          "expectedSeverity": "Critical",
+          "actualSeverity": "High"
+        },
+        {
+          "caseId": "js-sec-new-function-01",
+          "expectedId": "js-sec-new-function-01-f1",
+          "ruleId": "SEC-DYNAMIC-FUNCTION",
+          "expectedSeverity": "Critical",
+          "actualSeverity": "High"
+        },
+        {
+          "caseId": "js-sec-innerhtml-01",
+          "expectedId": "js-sec-innerhtml-01-f1",
+          "ruleId": "SEC-DOM-INNERHTML",
+          "expectedSeverity": "High",
+          "actualSeverity": "Medium"
+        },
+        {
+          "caseId": "node-sec-child-exec-01",
+          "expectedId": "node-sec-child-exec-01-f1",
+          "ruleId": "ESLINT-security/detect-child-process",
+          "expectedSeverity": "Critical",
+          "actualSeverity": "Medium"
+        },
+        {
+          "caseId": "node-sec-hardcoded-secret-01",
+          "expectedId": "node-sec-hardcoded-secret-01-f1",
+          "ruleId": "SEC-POSSIBLE-HARDCODED-SECRET",
+          "expectedSeverity": "Critical",
+          "actualSeverity": "High"
+        },
+        {
+          "caseId": "node-sec-path-traversal-01",
+          "expectedId": "node-sec-path-traversal-01-f1",
+          "ruleId": "ESLINT-security/detect-non-literal-fs-filename",
+          "expectedSeverity": "High",
+          "actualSeverity": "Medium"
+        },
+        {
+          "caseId": "ts-sec-eval-01",
+          "expectedId": "ts-sec-eval-01-f1",
+          "ruleId": "SEC-DYNAMIC-EVAL",
+          "expectedSeverity": "Critical",
+          "actualSeverity": "High"
+        },
+        {
+          "caseId": "react-sec-dangerously-set-html-01",
+          "expectedId": "react-sec-dangerously-set-html-01-f1",
+          "ruleId": "ESLINT-@eslint-react/dom-no-dangerously-set-innerhtml",
+          "expectedSeverity": "High",
+          "actualSeverity": "Low"
+        }
+      ]
+    }
+  },
+  "falsePositiveExamples": [
+    {
+      "caseId": "react-qual-hooks-conditional-01",
+      "language": "react",
+      "category": "quality",
+      "filename": "src/Profile.tsx",
+      "line": 5,
+      "ruleId": "ESLINT-react-hooks/rules-of-hooks",
+      "severity": "Medium",
+      "title": "ESLint: react-hooks/rules-of-hooks",
+      "source": "deterministic"
+    },
+    {
+      "caseId": "js-fp-trap-comment-eval-01",
+      "language": "javascript",
+      "category": "false_positive_trap",
+      "filename": "src/docs.js",
+      "line": 1,
+      "ruleId": "SEC-DYNAMIC-EVAL",
+      "severity": "High",
+      "title": "Dynamic code execution with eval",
+      "source": "deterministic"
+    }
+  ],
+  "falseNegativeExamples": [
+    {
+      "caseId": "js-logic-missing-await-01",
+      "language": "javascript",
+      "category": "logic",
+      "filename": "src/orders.js",
+      "affectedLines": [
+        2,
+        3
+      ],
+      "expectedSeverity": "High",
+      "deterministicSupported": false,
+      "expectedExplanation": "Async repo.insert(order) is likely missing await, so saved.id checks a Promise object instead of the record."
+    },
+    {
+      "caseId": "js-perf-nested-lookup-01",
+      "language": "javascript",
+      "category": "performance",
+      "filename": "src/match.js",
+      "affectedLines": [
+        3,
+        4
+      ],
+      "expectedSeverity": "Low",
+      "deterministicSupported": false,
+      "expectedExplanation": "Repeated Array.includes() inside a loop causes O(n*m) time complexity; use a Set."
+    },
+    {
+      "caseId": "node-sec-sqli-01",
+      "language": "nodejs",
+      "category": "security",
+      "filename": "src/users.ts",
+      "affectedLines": [
+        2
+      ],
+      "expectedSeverity": "Critical",
+      "deterministicSupported": false,
+      "expectedExplanation": "User input interpolated directly into a SQL query enables SQL injection."
+    },
+    {
+      "caseId": "node-perf-sync-fs-01",
+      "language": "nodejs",
+      "category": "performance",
+      "filename": "src/handler.ts",
+      "affectedLines": [
+        4
+      ],
+      "expectedSeverity": "Medium",
+      "deterministicSupported": true,
+      "expectedExplanation": "Synchronous readFileSync inside a request handler blocks the Node.js event loop."
+    },
+    {
+      "caseId": "ts-logic-off-by-one-01",
+      "language": "typescript",
+      "category": "logic",
+      "filename": "src/slice.ts",
+      "affectedLines": [
+        3,
+        4
+      ],
+      "expectedSeverity": "High",
+      "deterministicSupported": false,
+      "expectedExplanation": "Loop condition i <= values.length reads undefined past the end of the array and corrupts total to NaN."
+    }
+  ],
+  "runtime": {
+    "totalDurationMs": 631.31,
+    "meanLatencyMs": 26.3,
+    "medianLatencyMs": 8.1,
+    "p95LatencyMs": 210.33
+  },
+  "usage": {
+    "inputTokens": null,
+    "outputTokens": null,
+    "totalTokens": null,
+    "estimatedCostUsd": null
+  },
+  "caseErrors": []
+}

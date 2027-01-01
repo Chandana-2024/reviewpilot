@@ -42,6 +42,8 @@ export interface GitHubInstallationInfo {
   accountLogin: string;
   accountType: string;
   permissions: Record<string, string>;
+  appId?: number | null | undefined;
+  appSlug?: string | null | undefined;
 }
 
 export interface GitHubRepositoryInfo {
@@ -83,12 +85,18 @@ export interface GitHubPullRequestReviewComment {
   body: string;
   commitId: string | null;
   userLogin: string | null;
+  userType?: string | null | undefined;
+  performedViaGitHubAppId?: number | null | undefined;
+  performedViaGitHubAppSlug?: string | null | undefined;
 }
 
 export interface GitHubIssueComment {
   id: string;
   body: string;
   userLogin: string | null;
+  userType?: string | null | undefined;
+  performedViaGitHubAppId?: number | null | undefined;
+  performedViaGitHubAppSlug?: string | null | undefined;
 }
 
 export interface GitHubCreatedReview {

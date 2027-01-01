@@ -78,12 +78,30 @@ export interface TypeScriptDiagnosticsConfig {
   ignorePatterns?: readonly string[] | undefined;
 }
 
+export type TypeScriptIncompleteReason =
+  | "tsconfig-missing"
+  | "tsconfig-invalid"
+  | "timeout"
+  | "external-modules-skipped"
+  | "diagnostics-capped";
+
 export interface TypeScriptDiagnosticsResult {
   status: "completed" | "skipped" | "error";
   tsconfigPath: string | null;
   tsconfigStatus: "found" | "missing" | "invalid";
   findings: Finding[];
+  /** Actual total count of semantic Error diagnostics encountered (not capped by maxDiagnostics). */
   errorCount: number;
+  /** Number of TS2307 unresolved external module diagnostics skipped due to absent node_modules. */
+  skippedExternalModuleCount: number;
+  /** Number of diagnostics omitted because maxDiagnostics was reached. */
+  cappedDiagnosticsCount: number;
+  /** True when diagnostics stopped early due to timeout or maxDiagnostics cap. */
+  diagnosticsTruncated: boolean;
+  /** True only when a complete project type check ran with valid tsconfig, no timeout, no skipped external modules, and no truncation. */
+  fullTypeCheck: boolean;
+  /** Explicit reasons why fullTypeCheck is false. */
+  incompleteReasons: TypeScriptIncompleteReason[];
   timedOut: boolean;
   durationMs: number;
   limitations: string[];
@@ -143,6 +161,11 @@ export function runTypeScriptDiagnostics(params: {
       tsconfigStatus: "missing",
       findings: [],
       errorCount: 0,
+      skippedExternalModuleCount: 0,
+      cappedDiagnosticsCount: 0,
+      diagnosticsTruncated: false,
+      fullTypeCheck: false,
+      incompleteReasons: [],
       timedOut: false,
       durationMs: Date.now() - startMs,
       limitations: [],
@@ -188,6 +211,11 @@ export function runTypeScriptDiagnostics(params: {
       tsconfigStatus: "missing",
       findings: [],
       errorCount: 0,
+      skippedExternalModuleCount: 0,
+      cappedDiagnosticsCount: 0,
+      diagnosticsTruncated: false,
+      fullTypeCheck: false,
+      incompleteReasons: [],
       timedOut: false,
       durationMs: Date.now() - startMs,
       limitations: [],
@@ -330,6 +358,8 @@ export function runTypeScriptDiagnostics(params: {
     const seenIds = new Set<string>();
     let timedOut = false;
     let errorCount = 0;
+    let skippedExternalModuleCount = 0;
+    let cappedDiagnosticsCount = 0;
     let checkedSourceCount = 0;
 
     for (const vPath of sourceFilePaths) {
@@ -351,6 +381,17 @@ export function runTypeScriptDiagnostics(params: {
       // Only collect semantic diagnostics here; syntax errors are already covered by TS-SYNTAX.
       const semanticDiags = program.getSemanticDiagnostics(sf);
       for (const diag of semanticDiags) {
+        if (diag.code === 2307) {
+          const msg = ts.flattenDiagnosticMessageText(diag.messageText, " ");
+          if (!msg.includes("'.")) {
+            skippedExternalModuleCount += 1;
+            limitations.push(
+              `Skipped unresolved external module diagnostic in ${fromVirtualPath(vPath)}: ${msg}`
+            );
+            continue;
+          }
+        }
+
         if (diag.category === ts.DiagnosticCategory.Error) {
           errorCount += 1;
         }
@@ -361,16 +402,9 @@ export function runTypeScriptDiagnostics(params: {
           continue;
         }
 
-        // Ignore missing module declarations for third-party packages not included in snapshot
-        // when no node_modules exists, unless we still want to surface TS2307? Let's record TS2307 in limitations instead of noisy false-positives if external package!
-        if (diag.code === 2307) {
-          const msg = ts.flattenDiagnosticMessageText(diag.messageText, " ");
-          if (!msg.includes("'.")) {
-            limitations.push(
-              `Skipped unresolved external module diagnostic in ${fromVirtualPath(vPath)}: ${msg}`
-            );
-            continue;
-          }
+        if (findings.length >= maxDiagnostics) {
+          cappedDiagnosticsCount += 1;
+          continue;
         }
 
         const start = diag.start ?? 0;
@@ -423,18 +457,13 @@ export function runTypeScriptDiagnostics(params: {
           category: "type-safety",
           analyzer: "typescript"
         });
-
-        if (findings.length >= maxDiagnostics) {
-          limitations.push(
-            `TypeScript diagnostics capped at ${maxDiagnostics} finding(s).`
-          );
-          break;
-        }
       }
+    }
 
-      if (findings.length >= maxDiagnostics) {
-        break;
-      }
+    if (cappedDiagnosticsCount > 0) {
+      limitations.push(
+        `TypeScript diagnostics capped at ${maxDiagnostics} finding(s) (${cappedDiagnosticsCount} additional diagnostic(s) omitted).`
+      );
     }
 
     if (!timedOut && Date.now() - startMs > timeoutMs) {
@@ -444,12 +473,36 @@ export function runTypeScriptDiagnostics(params: {
       );
     }
 
+    const incompleteReasons: TypeScriptIncompleteReason[] = [];
+    if (tsconfigStatus === "missing") {
+      incompleteReasons.push("tsconfig-missing");
+    } else if (tsconfigStatus === "invalid") {
+      incompleteReasons.push("tsconfig-invalid");
+    }
+    if (timedOut) {
+      incompleteReasons.push("timeout");
+    }
+    if (skippedExternalModuleCount > 0) {
+      incompleteReasons.push("external-modules-skipped");
+    }
+    if (cappedDiagnosticsCount > 0) {
+      incompleteReasons.push("diagnostics-capped");
+    }
+
+    const diagnosticsTruncated = timedOut || cappedDiagnosticsCount > 0;
+    const fullTypeCheck = incompleteReasons.length === 0;
+
     return {
       status: "completed",
       tsconfigPath: discovered.path,
       tsconfigStatus,
       findings,
-      errorCount: findings.filter((f) => f.severity === "High").length,
+      errorCount,
+      skippedExternalModuleCount,
+      cappedDiagnosticsCount,
+      diagnosticsTruncated,
+      fullTypeCheck,
+      incompleteReasons,
       timedOut,
       durationMs: Date.now() - startMs,
       limitations
@@ -461,6 +514,11 @@ export function runTypeScriptDiagnostics(params: {
       tsconfigStatus,
       findings: [],
       errorCount: 0,
+      skippedExternalModuleCount: 0,
+      cappedDiagnosticsCount: 0,
+      diagnosticsTruncated: false,
+      fullTypeCheck: false,
+      incompleteReasons: [],
       timedOut: false,
       durationMs: Date.now() - startMs,
       limitations,

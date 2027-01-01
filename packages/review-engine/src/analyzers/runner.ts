@@ -13,14 +13,17 @@ import type {
 const DEFAULT_MAX_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MiB
 const DOCKER_EXECUTABLE = process.env.REVIEWPILOT_DOCKER_EXECUTABLE ?? "docker";
 
+// SRS Section 7 & 8.3: ALL tools running on untrusted customer code execute
+// with NO network access (--network none). Scanner rules and advisory databases
+// must be supplied out-of-band via read-only offlineDataMounts.
 const ANALYZER_CONTAINERS: Record<
   string,
-  { image: string; entrypoint: string; network: "none" | "bridge" }
+  { image: string; entrypoint: string; network: "none" }
 > = {
   semgrep: {
     image: "semgrep/semgrep:1.100.0",
     entrypoint: "semgrep",
-    network: "bridge"
+    network: "none"
   },
   gitleaks: {
     image: "zricethezav/gitleaks:v8.24.2",
@@ -30,14 +33,54 @@ const ANALYZER_CONTAINERS: Record<
   npm: {
     image: "node:22.13.1-alpine",
     entrypoint: "npm",
-    network: "bridge"
+    network: "none"
   },
   "osv-scanner": {
     image: "ghcr.io/google/osv-scanner:v2.0.2",
     entrypoint: "osv-scanner",
-    network: "bridge"
+    network: "none"
   }
 };
+
+const ALLOWED_OFFLINE_MOUNT_TARGETS = new Set<string>([
+  "/rules",
+  "/osv-db",
+  "/npm-cache"
+]);
+
+const ALLOWED_CONTAINER_ENV_KEYS = new Set<string>([
+  "OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY",
+  "NPM_CONFIG_CACHE"
+]);
+
+function validateOfflineDataMount(source: string, target: string): string {
+  if (!ALLOWED_OFFLINE_MOUNT_TARGETS.has(target)) {
+    throw new Error(`Offline data mount target "${target}" is not allow-listed.`);
+  }
+  const trimmed = source.trim();
+  if (
+    !trimmed ||
+    /[\r\n\t\0,]/.test(trimmed) ||
+    !path.isAbsolute(trimmed) ||
+    trimmed.split(/[\\/]/).includes("..")
+  ) {
+    throw new Error(
+      `Offline data mount source for "${target}" must be a safe absolute path without traversal.`
+    );
+  }
+  return path.resolve(trimmed);
+}
+
+/**
+ * Check whether local Docker analyzer execution is explicitly disabled in this process
+ * (for example in the internet-facing API container).
+ */
+export function isLocalDockerAnalyzerExecutionDisabled(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const raw = env.REVIEW_ALLOW_LOCAL_DOCKER_ANALYZERS?.trim().toLowerCase();
+  return raw === "false" || raw === "0";
+}
 
 /**
  * Build a minimal, secret-free environment for child analyzer processes.
@@ -99,6 +142,29 @@ export function buildDockerRunRequest(
   const mappedArgs = request.args.map((arg) =>
     arg.split(request.cwd).join("/workspace")
   );
+  const offlineMountArgs: string[] = [];
+  for (const mount of request.offlineDataMounts ?? []) {
+    const safeSource = validateOfflineDataMount(mount.source, mount.target);
+    offlineMountArgs.push(
+      "--mount",
+      `type=bind,source=${safeSource},target=${mount.target},readonly`
+    );
+  }
+  const extraEnvArgs: string[] = [];
+  const envOverrides = request.extraEnv ?? {};
+  for (const [key, value] of Object.entries(envOverrides)) {
+    if (!ALLOWED_CONTAINER_ENV_KEYS.has(key)) {
+      throw new Error(`Container environment variable "${key}" is not allow-listed.`);
+    }
+    if (/[\r\n\0]/.test(value)) {
+      throw new Error(`Container environment variable "${key}" contains invalid characters.`);
+    }
+    extraEnvArgs.push("--env", `${key}=${value}`);
+  }
+  const npmCacheEnv =
+    "NPM_CONFIG_CACHE" in envOverrides
+      ? []
+      : ["--env", "NPM_CONFIG_CACHE=/tmp/npm-cache"];
   const args = [
     "create",
     "--pull=never",
@@ -117,6 +183,7 @@ export function buildDockerRunRequest(
     "/tmp:rw,noexec,nosuid,size=64m",
     "--mount",
     `type=volume,source=${volumeName},target=/workspace,readonly`,
+    ...offlineMountArgs,
     "--workdir",
     "/workspace",
     "--env",
@@ -132,7 +199,9 @@ export function buildDockerRunRequest(
     "--env",
     "npm_config_ignore_scripts=true",
     "--env",
-    "NPM_CONFIG_CACHE=/tmp/npm-cache",
+    "npm_config_offline=true",
+    ...npmCacheEnv,
+    ...extraEnvArgs,
     "--entrypoint",
     container.entrypoint,
     container.image,
@@ -214,6 +283,28 @@ function isMissingDockerResource(result: DockerCliResult): boolean {
   );
 }
 
+/**
+ * Detect whether a Docker CLI error indicates the Docker runtime, daemon,
+ * socket, or pinned analyzer image is unavailable (as opposed to an analyzer bug).
+ */
+export function isDockerUnavailableResult(result: DockerCliResult): boolean {
+  if (result.error?.code === "ENOENT") {
+    return true;
+  }
+  const combined = `${result.error?.message ?? ""} ${result.stderr}`;
+  return (
+    /cannot connect to the docker daemon/i.test(combined) ||
+    /is the docker daemon running/i.test(combined) ||
+    /error during connect/i.test(combined) ||
+    /permission denied.*(?:docker\.sock|docker daemon socket)/i.test(combined) ||
+    /docker\.sock.*no such file or directory/i.test(combined) ||
+    /pipe\/docker_engine/i.test(combined) ||
+    /unable to find image.*locally/i.test(combined) ||
+    /no such image/i.test(combined) ||
+    /pull access denied/i.test(combined)
+  );
+}
+
 async function cleanupDockerSandbox(
   dockerRequest: NonNullable<ReturnType<typeof buildDockerRunRequest>>
 ): Promise<boolean> {
@@ -246,7 +337,31 @@ async function cleanupDockerSandbox(
 export const defaultCommandRunner: CommandRunner = async (
   request: CommandRunRequest
 ): Promise<CommandRunResponse> => {
-  const dockerRequest = buildDockerRunRequest(request);
+  if (isLocalDockerAnalyzerExecutionDisabled()) {
+    return {
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      notFound: true,
+      errorMessage:
+        "Local Docker analyzer execution is disabled in this service (REVIEW_ALLOW_LOCAL_DOCKER_ANALYZERS=false)."
+    };
+  }
+
+  let dockerRequest: ReturnType<typeof buildDockerRunRequest>;
+  try {
+    dockerRequest = buildDockerRunRequest(request);
+  } catch (error) {
+    return {
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      notFound: false,
+      errorMessage: error instanceof Error ? error.message : String(error)
+    };
+  }
   if (!dockerRequest) {
     return {
       exitCode: null,
@@ -272,7 +387,7 @@ export const defaultCommandRunner: CommandRunner = async (
       stdout: volumeCreation.stdout,
       stderr: volumeCreation.stderr,
       timedOut: Boolean(error.killed),
-      notFound: error.code === "ENOENT",
+      notFound: isDockerUnavailableResult(volumeCreation),
       errorMessage: `${dockerFailure(volumeCreation)}${cleaned ? "" : " Sandbox cleanup could not be confirmed."}`
     };
   }
@@ -289,7 +404,7 @@ export const defaultCommandRunner: CommandRunner = async (
       stdout: stageCreation.stdout,
       stderr: stageCreation.stderr,
       timedOut: Boolean(stageCreation.error.killed),
-      notFound: stageCreation.error.code === "ENOENT",
+      notFound: isDockerUnavailableResult(stageCreation),
       errorMessage: `${dockerFailure(stageCreation)}${cleaned ? "" : " Sandbox cleanup could not be confirmed."}`
     };
   }
@@ -310,7 +425,7 @@ export const defaultCommandRunner: CommandRunner = async (
       stdout: copy.stdout,
       stderr: copy.stderr,
       timedOut: Boolean(copy.error.killed),
-      notFound: copy.error.code === "ENOENT",
+      notFound: isDockerUnavailableResult(copy),
       errorMessage: `${dockerFailure(copy)}${cleaned ? "" : " Sandbox cleanup could not be confirmed."}`
     };
   }
@@ -344,7 +459,7 @@ export const defaultCommandRunner: CommandRunner = async (
       stdout: analyzerCreation.stdout,
       stderr: analyzerCreation.stderr,
       timedOut: Boolean(analyzerCreation.error.killed),
-      notFound: analyzerCreation.error.code === "ENOENT",
+      notFound: isDockerUnavailableResult(analyzerCreation),
       errorMessage: `${dockerFailure(analyzerCreation)}${cleaned ? "" : " Sandbox cleanup could not be confirmed."}`
     };
   }
@@ -372,7 +487,7 @@ export const defaultCommandRunner: CommandRunner = async (
       stdout: start.stdout,
       stderr: start.stderr,
       timedOut,
-      notFound: start.error.code === "ENOENT",
+      notFound: isDockerUnavailableResult(start),
       errorMessage: `${start.error.message}${cleaned ? "" : " Sandbox cleanup could not be confirmed."}`
     };
   }
@@ -390,7 +505,7 @@ export const defaultCommandRunner: CommandRunner = async (
       stdout: start.stdout,
       stderr: start.stderr,
       timedOut: false,
-      notFound: wait.error?.code === "ENOENT",
+      notFound: isDockerUnavailableResult(wait),
       errorMessage: `${dockerFailure(wait) ?? "Docker returned an invalid analyzer exit code."}${cleaned ? "" : " Sandbox cleanup could not be confirmed."}`
     };
   }

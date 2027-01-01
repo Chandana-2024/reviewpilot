@@ -1,14 +1,33 @@
 import { createHash } from "node:crypto";
-import type { Finding, RepositoryReviewResult } from "@review-bot/review-engine";
+import type {
+  Finding,
+  RepositoryReviewResult,
+  VerificationStatus
+} from "@review-bot/review-engine";
 import type { PrismaClientLike } from "./client.js";
 import {
   DatabaseUnavailableError,
   isReviewJobNewerThan,
   LATEST_REVIEW_JOB_ORDER_BY,
+  type FindingFeedbackStateDb,
+  type FindingVerificationStatusDb,
   type ReviewFindingRecord,
   type ReviewJobRecord,
   type ReviewResultRecord
 } from "./types.js";
+
+export interface ReviewExecutionMetadata {
+  reviewStatus?: "COMPLETED" | "FAILED" | "SUPERSEDED" | undefined;
+  completedAt?: Date | null | undefined;
+  llmProvider?: string | null | undefined;
+  llmDetectorModel?: string | null | undefined;
+  llmVerifierModel?: string | null | undefined;
+  reviewDurationMs?: number | null | undefined;
+  inputTokens?: number | null | undefined;
+  outputTokens?: number | null | undefined;
+  totalTokens?: number | null | undefined;
+  estimatedCostUsd?: number | null | undefined;
+}
 
 export interface PersistReviewResultInput {
   jobId: string;
@@ -17,6 +36,8 @@ export interface PersistReviewResultInput {
   pullRequestNumber: number;
   headSha: string;
   review: RepositoryReviewResult;
+  /** Optional execution/LLM usage metadata (never invented when unavailable). */
+  executionMetadata?: ReviewExecutionMetadata | undefined;
   /** Mark ReviewJob COMPLETED in the same transaction (default: true). */
   completeJob?: boolean | undefined;
 }
@@ -78,6 +99,63 @@ export function buildReviewFindingKey(
   return occurrenceIndex > 0 ? `${digest}-${occurrenceIndex}` : digest;
 }
 
+function mapVerificationStatusToDb(
+  status?: VerificationStatus
+): FindingVerificationStatusDb | null {
+  switch (status) {
+    case "verified":
+      return "VERIFIED";
+    case "rejected":
+      return "REJECTED";
+    case "uncertain":
+      return "UNCERTAIN";
+    case "unavailable":
+      return "UNAVAILABLE";
+    default:
+      return null;
+  }
+}
+
+function mapFeedbackStateToDb(
+  state?: Finding["feedbackState"]
+): FindingFeedbackStateDb {
+  switch (state) {
+    case "accepted":
+      return "ACCEPTED";
+    case "dismissed":
+      return "DISMISSED";
+    case "false_positive":
+      return "FALSE_POSITIVE";
+    case "resolved":
+      return "RESOLVED";
+    default:
+      return "PENDING";
+  }
+}
+
+function serializeDimensionScores(
+  review: RepositoryReviewResult
+): Record<string, unknown> {
+  const cs = review.codeStrength;
+  const dims: Record<string, unknown> = {};
+  for (const [id, dim] of Object.entries(cs.dimensions ?? {})) {
+    dims[id] = {
+      score: dim.score,
+      status: dim.status,
+      weight: dim.weight,
+      penalty: dim.penalty,
+      findingCount: dim.findingCount
+    };
+  }
+  return {
+    score: cs.score,
+    measuredWeight: cs.measuredWeight,
+    unavailableWeight: cs.unavailableWeight,
+    unmeasuredDimensions: cs.unmeasuredDimensions,
+    dimensions: dims
+  };
+}
+
 function mapFindingsToRows(
   reviewResultId: string,
   findings: readonly Finding[]
@@ -103,12 +181,27 @@ function mapFindingsToRows(
           : null,
       filePath: finding.filePath ?? "unknown",
       lineNumber: finding.inlineCommentLine ?? finding.line,
+      startLine: finding.startLine ?? finding.line ?? null,
+      endLine: finding.endLine ?? finding.startLine ?? finding.line ?? null,
       title: finding.title,
       description: finding.description ?? finding.explanation,
       recommendation: finding.suggestedFix ?? finding.suggestion,
+      evidence:
+        typeof finding.evidence === "string" && finding.evidence.length > 0
+          ? finding.evidence
+          : null,
+      suggestedReplacement:
+        typeof finding.suggestedReplacement === "string" &&
+        finding.suggestedReplacement.length > 0
+          ? finding.suggestedReplacement
+          : null,
       source: finding.source,
       category: finding.category ?? null,
-      analyzer: finding.analyzer ?? null
+      analyzer: finding.analyzer ?? null,
+      model: finding.model ?? null,
+      promptVersion: finding.promptVersion ?? null,
+      verificationStatus: mapVerificationStatusToDb(finding.verificationStatus),
+      feedbackState: mapFeedbackStateToDb(finding.feedbackState)
     };
   });
 }
@@ -271,6 +364,29 @@ export function createReviewResultRepository(
             input.review.findingStats?.presentedCount ??
             input.review.findings.length;
           const codeStrengthScore = Math.round(input.review.codeStrength.score);
+          const dimensionScores = serializeDimensionScores(input.review);
+          const limitedConfidence = input.review.limitedConfidence ?? null;
+          const meta = input.executionMetadata;
+          const completedAt =
+            meta?.completedAt !== undefined
+              ? meta.completedAt
+              : (input.completeJob ?? true)
+                ? new Date()
+                : null;
+          const resultMetadata = {
+            dimensionScores,
+            limitedConfidence,
+            reviewStatus: meta?.reviewStatus ?? "COMPLETED",
+            completedAt,
+            llmProvider: meta?.llmProvider ?? null,
+            llmDetectorModel: meta?.llmDetectorModel ?? null,
+            llmVerifierModel: meta?.llmVerifierModel ?? null,
+            reviewDurationMs: meta?.reviewDurationMs ?? null,
+            inputTokens: meta?.inputTokens ?? null,
+            outputTokens: meta?.outputTokens ?? null,
+            totalTokens: meta?.totalTokens ?? null,
+            estimatedCostUsd: meta?.estimatedCostUsd ?? null
+          };
 
           const savedResult = (await tx.reviewResult.upsert({
             where: { reviewJobId: job.id },
@@ -287,7 +403,8 @@ export function createReviewResultRepository(
               aiReviewMessage: input.review.aiReviewMessage ?? null,
               filesReviewedCount,
               totalFindingsCount,
-              presentedFindingsCount
+              presentedFindingsCount,
+              ...resultMetadata
             },
             update: {
               headSha: input.headSha,
@@ -298,7 +415,8 @@ export function createReviewResultRepository(
               aiReviewMessage: input.review.aiReviewMessage ?? null,
               filesReviewedCount,
               totalFindingsCount,
-              presentedFindingsCount
+              presentedFindingsCount,
+              ...resultMetadata
             }
           })) as ReviewResultRecord;
 

@@ -21,6 +21,7 @@ export const SUPPORTED_PR_ACTIONS = [
   "synchronize",
   "reopened",
   "ready_for_review",
+  "review_requested",
   "closed"
 ] as const;
 

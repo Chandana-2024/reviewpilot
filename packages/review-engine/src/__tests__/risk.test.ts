@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { assessBlastRadius, calculatePrRisk } from "../risk.js";
+import {
+  assessBlastRadius,
+  assessLimitedConfidence,
+  calculatePrRisk
+} from "../risk.js";
 import type { Finding } from "../types.js";
 
 function makeFinding(overrides: Partial<Finding> = {}): Finding {
@@ -201,5 +205,73 @@ describe("calculatePrRisk", () => {
       })
     ]);
     expect(unknownAi.level).toBe("High");
+  });
+
+  it("never downgrades a verified Critical finding to Medium when confidence is low or unknown", () => {
+    const lowConf = calculatePrRisk([
+      makeFinding({
+        ruleId: "AI-CRIT-LOW",
+        severity: "Critical",
+        confidence: 0.2,
+        source: "ai",
+        verificationStatus: "verified"
+      })
+    ]);
+    expect(lowConf.level).toBe("High");
+    expect(lowConf.hasUncertainCriticalGate).toBe(true);
+    expect(lowConf.uncertaintyReasons?.some((r) => /low\/uncertain/i.test(r))).toBe(true);
+
+    const detLowConf = calculatePrRisk([
+      makeFinding({
+        ruleId: "DET-CRIT-LOW",
+        severity: "Critical",
+        confidence: 0.1,
+        source: "deterministic"
+      })
+    ]);
+    expect(detLowConf.level).toBe("High");
+    expect(detLowConf.hasUncertainCriticalGate).toBe(true);
+  });
+
+  it("builds standardized limited-confidence notices for missing evidence, unavailable tools, and incomplete checks", () => {
+    const full = assessLimitedConfidence({
+      findings: [makeFinding({ evidence: "eval(x)" })],
+      aiReviewStatus: "completed",
+      analyzerStatuses: [{ analyzer: "semgrep", status: "completed" }],
+      typeCheckIncompleteReasons: [],
+      snapshotWarnings: [],
+      unmeasuredDimensions: []
+    });
+    expect(full.active).toBe(false);
+    expect(full.reasons).toHaveLength(0);
+
+    const limited = assessLimitedConfidence({
+      findings: [
+        makeFinding({ evidence: "" }),
+        makeFinding({
+          id: "ai-u",
+          source: "ai",
+          verificationStatus: "uncertain"
+        })
+      ],
+      aiReviewStatus: "unavailable",
+      analyzerStatuses: [
+        { analyzer: "semgrep", status: "unavailable", reason: "Docker missing" },
+        { analyzer: "gitleaks", status: "error", reason: "Timeout" }
+      ],
+      typeCheckIncompleteReasons: ["tsconfig-missing", "external-modules-skipped"],
+      snapshotWarnings: ["Skipped lockfile due to budget."],
+      unmeasuredDimensions: ["testing", "performance"]
+    });
+    expect(limited.active).toBe(true);
+    const codes = new Set(limited.reasons.map((r) => r.code));
+    expect(codes.has("ai_unavailable")).toBe(true);
+    expect(codes.has("analyzer_unavailable")).toBe(true);
+    expect(codes.has("analyzer_failed")).toBe(true);
+    expect(codes.has("typecheck_incomplete")).toBe(true);
+    expect(codes.has("snapshot_truncated")).toBe(true);
+    expect(codes.has("missing_evidence")).toBe(true);
+    expect(codes.has("uncertain_findings")).toBe(true);
+    expect(codes.has("unmeasured_dimensions")).toBe(true);
   });
 });

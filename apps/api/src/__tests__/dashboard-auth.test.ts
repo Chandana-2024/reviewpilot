@@ -36,6 +36,7 @@ function cookieValue(cookies: string | string[] | undefined, name: string): stri
 }
 
 const oauthEnv = {
+  NODE_ENV: "test",
   GITHUB_CLIENT_ID: "client-id",
   GITHUB_CLIENT_SECRET: "client-secret",
   GITHUB_OAUTH_CALLBACK_URL:

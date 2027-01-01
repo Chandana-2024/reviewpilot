@@ -21,12 +21,25 @@ export interface AnalyzerRunResult {
   metadata?: Record<string, unknown> | undefined;
 }
 
+export type AllowedOfflineMountTarget = "/rules" | "/osv-db" | "/npm-cache";
+
+export interface OfflineDataMount {
+  /** Absolute host/runner path containing pre-fetched trusted rules or advisory DBs. */
+  source: string;
+  /** Fixed allow-listed read-only container target path. */
+  target: AllowedOfflineMountTarget;
+}
+
 export interface CommandRunRequest {
   command: string;
   args: readonly string[];
   cwd: string;
   timeoutMs: number;
   maxBufferBytes?: number | undefined;
+  /** Optional trusted read-only rule/advisory DB mounts (never writable). */
+  offlineDataMounts?: readonly OfflineDataMount[] | undefined;
+  /** Optional allow-listed non-secret container env overrides. */
+  extraEnv?: Readonly<Record<string, string>> | undefined;
 }
 
 export interface CommandRunResponse {

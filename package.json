@@ -16,6 +16,8 @@
   "build": "npm run build --workspace @review-bot/review-engine && npm run build --workspace @review-bot/api && npm run build --workspace @review-bot/web",
   "db:generate": "npm run db:generate --workspace @review-bot/api",
   "db:migrate": "npm run db:migrate --workspace @review-bot/api",
+  "benchmark:deterministic": "npm run build --workspace @review-bot/review-engine && npm run build --workspace @review-bot/api && node apps/api/dist/benchmark/cli.js --mode=deterministic",
+  "benchmark:live": "npm run build --workspace @review-bot/review-engine && npm run build --workspace @review-bot/api && node apps/api/dist/benchmark/cli.js --mode=live",
     "test": "npm run test --workspace @review-bot/review-engine && npm run build --workspace @review-bot/review-engine && npm run test --workspace @review-bot/api && npm run test --workspace @review-bot/web",
   "typecheck": "npm run typecheck --workspace @review-bot/review-engine && npm run build --workspace @review-bot/review-engine && npm run typecheck --workspace @review-bot/api && npm run typecheck --workspace @review-bot/web"
 },

@@ -6,12 +6,29 @@ import { buildApp } from "../app.js";
 const {
   mockReviewWithAi,
   mockValidateAiEvidence,
-  mockVerifyAiFindings
+  mockVerifyAiFindings,
+  mockReviewRepositoryDiffOverride
 } = vi.hoisted(() => ({
   mockReviewWithAi: vi.fn(),
   mockValidateAiEvidence: vi.fn(),
-  mockVerifyAiFindings: vi.fn()
+  mockVerifyAiFindings: vi.fn(),
+  mockReviewRepositoryDiffOverride: {
+    fn: null as null | ((...args: unknown[]) => unknown)
+  }
 }));
+
+vi.mock("@review-bot/review-engine", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@review-bot/review-engine")>();
+  return {
+    ...actual,
+    reviewRepositoryDiff: (...args: unknown[]) =>
+      mockReviewRepositoryDiffOverride.fn
+        ? mockReviewRepositoryDiffOverride.fn(...args)
+        : actual.reviewRepositoryDiff(
+            ...(args as Parameters<typeof actual.reviewRepositoryDiff>)
+          )
+  };
+});
 
 vi.mock("../ai-review.js", () => ({
   reviewWithAi: mockReviewWithAi
@@ -68,6 +85,7 @@ describe("POST /api/review/diff", () => {
     mockReviewWithAi.mockReset();
     mockValidateAiEvidence.mockReset();
     mockVerifyAiFindings.mockReset();
+    mockReviewRepositoryDiffOverride.fn = null;
   });
 
   afterEach(async () => {
@@ -179,5 +197,77 @@ describe("POST /api/review/diff", () => {
     });
     expect(badDiffRes.statusCode).toBe(400);
     expect(badDiffRes.json().error).toMatch(/malformed/i);
+  });
+
+  it("reports aiReviewStatus as unavailable when AI verification is unavailable on PR diff", async () => {
+    vi.stubEnv("GROQ_API_KEY", "gsk_test_key_diff");
+
+    const aiFinding: Finding = {
+      id: "ai-auth-unavail",
+      filePath: "src/auth/session.ts",
+      ruleId: "AI-AUTH-BYPASS",
+      title: "Session validation evaluates untrusted expression",
+      severity: "Critical",
+      confidence: 0.95,
+      line: 2,
+      column: 14,
+      evidence: "eval(expr)",
+      explanation: "Untrusted eval in session verification.",
+      suggestion: "Remove eval.",
+      category: "security",
+      source: "ai"
+    };
+
+    mockReviewWithAi.mockResolvedValue([aiFinding]);
+    mockValidateAiEvidence.mockReturnValue({
+      accepted: [aiFinding],
+      ambiguous: [],
+      rejected: []
+    });
+    mockVerifyAiFindings.mockResolvedValue([
+      {
+        ...aiFinding,
+        verificationStatus: "unavailable",
+        rejectionReason: "Verifier service unavailable"
+      }
+    ]);
+
+    app = await buildApp();
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/review/diff",
+      payload: {
+        diff: sampleDiff,
+        files: sampleFiles
+      }
+    });
+
+    const body = res.json();
+    expect(res.statusCode).toBe(200);
+    expect(body.aiReviewStatus).toBe("unavailable");
+    expect(body.findings.some((f: Finding) => f.id === aiFinding.id)).toBe(
+      false
+    );
+  });
+
+  it("returns HTTP 500 for unexpected internal errors during PR diff review", async () => {
+    mockReviewRepositoryDiffOverride.fn = () => {
+      throw new Error("unexpected engine failure gsk_secret_value");
+    };
+
+    app = await buildApp();
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/review/diff",
+      payload: {
+        diff: sampleDiff,
+        files: sampleFiles
+      }
+    });
+
+    expect(res.statusCode).toBe(500);
+    expect(res.json()).toEqual({ error: "Internal server error" });
   });
 });

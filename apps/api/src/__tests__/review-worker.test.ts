@@ -5,7 +5,8 @@ import { describe, expect, it, vi } from "vitest";
 import { buildApp } from "../app.js";
 import {
   calculateCodeStrength,
-  calculatePrRisk
+  calculatePrRisk,
+  type CommandRunner
 } from "@review-bot/review-engine";
 import {
   closeDatabaseConnection,
@@ -44,7 +45,9 @@ import {
   createPrBudgetedAiReviewer,
   createReviewWorkerProcessor,
   loadPrSnapshot,
+  loadWorkerAnalyzersConfigFromEnv,
   startWorkerRuntime,
+  validateWorkerAnalyzersConfig,
   type GitHubClientFactoryLike
 } from "../worker/index.js";
 
@@ -1498,6 +1501,764 @@ describe("Background PR Review Worker & Result Persistence (mocked)", () => {
     expect(Object.keys(snapshot.files)).toEqual([
       "reviewpilot-webhook-test.ts"
     ]);
+  });
+
+  it("validates worker analyzer config and loads explicit opt-in defaults safely from env", () => {
+    const defaults = loadWorkerAnalyzersConfigFromEnv({});
+    expect(defaults).toEqual({
+      semgrep: { enabled: false },
+      gitleaks: { enabled: false },
+      npmAudit: { enabled: false, offline: true },
+      osvScanner: { enabled: false, offline: true }
+    });
+
+    const configured = loadWorkerAnalyzersConfigFromEnv({
+      REVIEW_ENABLE_SEMGREP: "true",
+      REVIEW_ENABLE_GITLEAKS: "1",
+      REVIEW_ENABLE_NPM_AUDIT: "false",
+      REVIEW_ENABLE_OSV_SCANNER: "true",
+      REVIEW_ANALYZER_TIMEOUT_MS: "25000",
+      REVIEW_SEMGREP_CONFIG: "p/security-audit",
+      REVIEW_NPM_AUDIT_OFFLINE: "true",
+      REVIEW_OSV_SCANNER_OFFLINE: "1"
+    });
+    expect(configured).toEqual({
+      semgrep: { enabled: true, configRef: "p/security-audit", timeoutMs: 25000 },
+      gitleaks: { enabled: true, timeoutMs: 25000 },
+      npmAudit: { enabled: false, offline: true, timeoutMs: 25000 },
+      osvScanner: { enabled: true, offline: true, timeoutMs: 25000 }
+    });
+
+    expect(() =>
+      loadWorkerAnalyzersConfigFromEnv({ REVIEW_ENABLE_SEMGREP: "maybe" })
+    ).toThrow(/Invalid boolean/i);
+    expect(() =>
+      loadWorkerAnalyzersConfigFromEnv({ REVIEW_ANALYZER_TIMEOUT_MS: "50" })
+    ).toThrow(/Invalid timeout/i);
+    expect(() =>
+      validateWorkerAnalyzersConfig({
+        semgrep: { enabled: true, executable: "/bin/sh" }
+      })
+    ).toThrow(/allow-listed/i);
+    expect(() =>
+      validateWorkerAnalyzersConfig({
+        semgrep: { enabled: true, configRef: "--exec=whoami" }
+      })
+    ).toThrow(/configRef/i);
+    expect(() =>
+      validateWorkerAnalyzersConfig({
+        npmAudit: { enabled: true, timeoutMs: 999_999 }
+      })
+    ).toThrow(/Invalid worker analyzer configuration/i);
+  });
+
+  it("keeps all external scanners skipped by default and ignores runners unless explicitly opted in", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const payload = makePayload(sha);
+    await persistence.reviewJobs.create({
+      jobId: buildPrReviewJobId(payload),
+      installationId: payload.installationId,
+      repositoryId: payload.repositoryId,
+      repositoryOwner: payload.repositoryOwner,
+      repositoryName: payload.repositoryName,
+      pullRequestNumber: payload.pullRequestNumber,
+      baseSha: payload.baseSha,
+      headSha: payload.headSha,
+      status: "QUEUED"
+    });
+
+    const unusedRunner: CommandRunner = vi.fn(async () => ({
+      exitCode: 0,
+      stdout: "[]",
+      stderr: "",
+      timedOut: false,
+      notFound: false
+    }));
+    const infoLogs: Array<{ meta: Record<string, unknown>; message: string }> =
+      [];
+    const baseFactory = makeGitHubFactory({ initialHeadSha: sha });
+    const baseClient = baseFactory.forInstallation(700);
+    const requestedPaths: string[] = [];
+    const checkConclusions: Array<{
+      conclusion: string;
+      title: string;
+      summary: string;
+    }> = [];
+    const summaryBodies: string[] = [];
+
+    const client: GitHubInstallationClient = {
+      ...baseClient,
+      async getFileContentAtSha(owner, repo, filePath, ref) {
+        requestedPaths.push(filePath);
+        return baseClient.getFileContentAtSha(owner, repo, filePath, ref);
+      },
+      async startReviewCheckRun() {
+        return 10;
+      },
+      async completeReviewCheckRun(_o, _r, _id, params) {
+        checkConclusions.push(params);
+      },
+      async createIssueComment(_o, _r, _n, body) {
+        summaryBodies.push(body);
+        return { id: "3001", body, userLogin: "reviewpilot[bot]" };
+      }
+    };
+
+    const processor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: { forInstallation: () => client },
+      aiReviewer: null,
+      logger: {
+        info: (meta, message) => infoLogs.push({ meta, message })
+      },
+      reviewOptions: {
+        enableTypeCheck: false,
+        enableAstContext: false,
+        analyzers: {
+          semgrep: { enabled: false, runner: unusedRunner },
+          gitleaks: { runner: unusedRunner },
+          npmAudit: { enabled: false, runner: unusedRunner },
+          osvScanner: { runner: unusedRunner }
+        }
+      }
+    });
+
+    await processor.processPullRequestReview(payload, {
+      jobId: buildPrReviewJobId(payload),
+      attemptsMade: 0
+    });
+
+    expect(unusedRunner).not.toHaveBeenCalled();
+    expect(requestedPaths).not.toContain("package.json");
+    expect(requestedPaths).not.toContain("package-lock.json");
+    const completionLog = infoLogs.find((l) =>
+      Array.isArray(l.meta.scannerStatuses)
+    );
+    expect(completionLog?.meta.scannerStatuses).toEqual([
+      { analyzer: "semgrep", status: "skipped", findingCount: 0 },
+      { analyzer: "gitleaks", status: "skipped", findingCount: 0 },
+      { analyzer: "npm-audit", status: "skipped", findingCount: 0 },
+      { analyzer: "osv-scanner", status: "skipped", findingCount: 0 }
+    ]);
+    expect(summaryBodies[0]).toContain("Security & Dependency Scanners:");
+    expect(checkConclusions[0]?.conclusion).toBe("failure");
+  });
+
+  it("passes enabled scanners (including dependency manifests/lockfiles on lockfile-only PRs) into reviewRepositoryDiff and reports completed statuses", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const payload = makePayload(sha);
+    const jobId = buildPrReviewJobId(payload);
+    await persistence.reviewJobs.create({
+      jobId,
+      installationId: payload.installationId,
+      repositoryId: payload.repositoryId,
+      repositoryOwner: payload.repositoryOwner,
+      repositoryName: payload.repositoryName,
+      pullRequestNumber: payload.pullRequestNumber,
+      baseSha: payload.baseSha,
+      headSha: payload.headSha,
+      status: "QUEUED"
+    });
+
+    const lockfileDiff = [
+      "diff --git a/package-lock.json b/package-lock.json",
+      "--- a/package-lock.json",
+      "+++ b/package-lock.json",
+      "@@ -1,2 +1,3 @@",
+      ' {"name":"demo",',
+      '+ "lockfileVersion":3',
+      " }"
+    ].join("\n");
+
+    const semgrepRunner: CommandRunner = vi.fn(async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ results: [] }),
+      stderr: "",
+      timedOut: false,
+      notFound: false
+    }));
+    const gitleaksRunner: CommandRunner = vi.fn(async () => ({
+      exitCode: 0,
+      stdout: "[]",
+      stderr: "",
+      timedOut: false,
+      notFound: false
+    }));
+    const npmAuditRunner: CommandRunner = vi.fn(async () => ({
+      exitCode: 1,
+      stdout: JSON.stringify({
+        vulnerabilities: {
+          lodash: {
+            name: "lodash",
+            severity: "high",
+            range: "<4.17.21",
+            via: [
+              {
+                name: "lodash",
+                title: "Prototype Pollution in lodash",
+                url: "https://github.com/advisories/GHSA-jf85-cpcp-j695"
+              }
+            ]
+          }
+        }
+      }),
+      stderr: "",
+      timedOut: false,
+      notFound: false
+    }));
+    const osvRunner: CommandRunner = vi.fn(async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ results: [] }),
+      stderr: "",
+      timedOut: false,
+      notFound: false
+    }));
+
+    const baseFactory = makeGitHubFactory({
+      initialHeadSha: sha,
+      diff: lockfileDiff,
+      files: {
+        "package.json": JSON.stringify({ name: "demo", version: "1.0.0" }),
+        "package-lock.json": JSON.stringify({
+          name: "demo",
+          lockfileVersion: 3
+        }),
+        ".npmrc": "//registry.npmjs.org/:_authToken=secret-token"
+      }
+    });
+    const baseClient = baseFactory.forInstallation(700);
+    const requestedPaths: string[] = [];
+    const summaryBodies: string[] = [];
+    const infoLogs: Array<{ meta: Record<string, unknown>; message: string }> =
+      [];
+
+    const client: GitHubInstallationClient = {
+      ...baseClient,
+      async getFileContentAtSha(owner, repo, filePath, ref) {
+        requestedPaths.push(filePath);
+        return baseClient.getFileContentAtSha(owner, repo, filePath, ref);
+      },
+      async createIssueComment(_o, _r, _n, body) {
+        summaryBodies.push(body);
+        return { id: "3001", body, userLogin: "reviewpilot[bot]" };
+      }
+    };
+
+    const processor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: { forInstallation: () => client },
+      aiReviewer: null,
+      logger: {
+        info: (meta, message) => infoLogs.push({ meta, message })
+      },
+      reviewOptions: {
+        enableTypeCheck: false,
+        enableAstContext: false,
+        analyzers: {
+          semgrep: { enabled: true, runner: semgrepRunner },
+          gitleaks: { enabled: true, runner: gitleaksRunner },
+          npmAudit: { enabled: true, runner: npmAuditRunner },
+          osvScanner: { enabled: true, runner: osvRunner }
+        }
+      }
+    });
+
+    await processor.processPullRequestReview(payload, {
+      jobId,
+      attemptsMade: 0
+    });
+
+    expect(requestedPaths).toContain("package.json");
+    expect(requestedPaths).toContain("package-lock.json");
+    expect(requestedPaths).not.toContain(".npmrc");
+    expect(semgrepRunner).toHaveBeenCalledTimes(1);
+    expect(gitleaksRunner).toHaveBeenCalledTimes(1);
+    expect(npmAuditRunner).toHaveBeenCalledTimes(1);
+    expect(osvRunner).toHaveBeenCalledTimes(1);
+
+    const savedJob = db.state.jobs.get(jobId)!;
+    expect(savedJob.status).toBe("COMPLETED");
+    const saved = await persistence.reviewResults.findWithFindingsByReviewJobId(
+      savedJob.id
+    );
+    expect(
+      saved?.findings.some((f) => f.ruleId === "NPM-AUDIT-GHSA-JF85-CPCP-J695")
+    ).toBe(true);
+
+    const completionLog = infoLogs.find((l) =>
+      Array.isArray(l.meta.scannerStatuses)
+    );
+    expect(completionLog?.meta.scannerStatuses).toEqual([
+      { analyzer: "semgrep", status: "completed", findingCount: 0 },
+      { analyzer: "gitleaks", status: "completed", findingCount: 0 },
+      { analyzer: "npm-audit", status: "completed", findingCount: 1 },
+      { analyzer: "osv-scanner", status: "completed", findingCount: 0 }
+    ]);
+    expect(summaryBodies[0]).toContain("`semgrep`: `completed`");
+    expect(summaryBodies[0]).toContain("`npm-audit`: `completed`");
+    expect(summaryBodies[0]).toContain("`osv-scanner`: `completed`");
+  });
+
+  it("reports unavailable Docker and failed scanners honestly without a misleading success Check Run", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const payload = makePayload(sha);
+    const jobId = buildPrReviewJobId(payload);
+    await persistence.reviewJobs.create({
+      jobId,
+      installationId: payload.installationId,
+      repositoryId: payload.repositoryId,
+      repositoryOwner: payload.repositoryOwner,
+      repositoryName: payload.repositoryName,
+      pullRequestNumber: payload.pullRequestNumber,
+      baseSha: payload.baseSha,
+      headSha: payload.headSha,
+      status: "QUEUED"
+    });
+
+    const cleanDiff = [
+      "diff --git a/src/clean.ts b/src/clean.ts",
+      "--- a/src/clean.ts",
+      "+++ b/src/clean.ts",
+      "@@ -1 +1,2 @@",
+      " export const value = 1;",
+      "+export const next = value + 1;"
+    ].join("\n");
+
+    const unavailableRunner: CommandRunner = vi.fn(async () => ({
+      exitCode: null,
+      stdout: "",
+      stderr: "Cannot connect to the Docker daemon",
+      timedOut: false,
+      notFound: true
+    }));
+    const failedRunner: CommandRunner = vi.fn(async () => ({
+      exitCode: 2,
+      stdout: "",
+      stderr: "scanner crashed",
+      timedOut: false,
+      notFound: false
+    }));
+
+    const baseFactory = makeGitHubFactory({
+      initialHeadSha: sha,
+      diff: cleanDiff,
+      files: {
+        "src/clean.ts": "export const value = 1;\nexport const next = value + 1;\n"
+      }
+    });
+    const baseClient = baseFactory.forInstallation(700);
+    const checkUpdates: Array<{
+      conclusion: string;
+      title: string;
+      summary: string;
+    }> = [];
+    const summaryBodies: string[] = [];
+    const warnings: Array<{ meta: Record<string, unknown>; message: string }> =
+      [];
+
+    const client: GitHubInstallationClient = {
+      ...baseClient,
+      async startReviewCheckRun() {
+        return 77;
+      },
+      async completeReviewCheckRun(_o, _r, _id, params) {
+        checkUpdates.push(params);
+      },
+      async createIssueComment(_o, _r, _n, body) {
+        summaryBodies.push(body);
+        return { id: "3001", body, userLogin: "reviewpilot[bot]" };
+      }
+    };
+
+    const processor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: { forInstallation: () => client },
+      aiReviewer: null,
+      logger: {
+        warn: (meta, message) => warnings.push({ meta, message })
+      },
+      reviewOptions: {
+        enableTypeCheck: false,
+        enableAstContext: false,
+        analyzers: {
+          semgrep: { enabled: true, runner: unavailableRunner },
+          gitleaks: { enabled: true, runner: failedRunner },
+          npmAudit: { enabled: false },
+          osvScanner: { enabled: false }
+        }
+      }
+    });
+
+    await processor.processPullRequestReview(payload, {
+      jobId,
+      attemptsMade: 0
+    });
+
+    expect(checkUpdates).toHaveLength(1);
+    expect(checkUpdates[0]!.conclusion).toBe("neutral");
+    expect(checkUpdates[0]!.title).toContain("2 scanner(s) incomplete");
+    expect(checkUpdates[0]!.summary).toContain("semgrep: unavailable");
+    expect(checkUpdates[0]!.summary).toContain("gitleaks: failed");
+    expect(summaryBodies[0]).toContain("`semgrep`: `unavailable`");
+    expect(summaryBodies[0]).toContain("`gitleaks`: `failed`");
+    expect(summaryBodies[0]).toContain("Incomplete Scan Warning");
+    expect(warnings.some((w) => Array.isArray(w.meta.incompleteScanners))).toBe(
+      true
+    );
+  });
+
+  it("continues review and comment publication when GitHub Check Run creation fails", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const payload = makePayload(sha);
+    const jobId = buildPrReviewJobId(payload);
+    await persistence.reviewJobs.create({
+      jobId,
+      installationId: payload.installationId,
+      repositoryId: payload.repositoryId,
+      repositoryOwner: payload.repositoryOwner,
+      repositoryName: payload.repositoryName,
+      pullRequestNumber: payload.pullRequestNumber,
+      baseSha: payload.baseSha,
+      headSha: payload.headSha,
+      status: "QUEUED"
+    });
+
+    const baseFactory = makeGitHubFactory({
+      initialHeadSha: sha,
+      diff: [
+        "diff --git a/src/example.ts b/src/example.ts",
+        "--- a/src/example.ts",
+        "+++ b/src/example.ts",
+        "@@ -1 +1,2 @@",
+        " export const ok = true;",
+        "+export const bad = eval('x');"
+      ].join("\n"),
+      files: {
+        "src/example.ts": "export const ok = true;\nexport const bad = eval('x');\n"
+      }
+    });
+    const baseClient = baseFactory.forInstallation(700);
+    const summaryBodies: string[] = [];
+    const warnings: Array<{ meta: Record<string, unknown>; message: string }> =
+      [];
+    const completeSpy = vi.fn(async () => {});
+
+    const client: GitHubInstallationClient = {
+      ...baseClient,
+      async startReviewCheckRun() {
+        throw new GitHubApiError({
+          message: "Resource not accessible by integration (checks:write)",
+          status: 403,
+          code: "FORBIDDEN"
+        });
+      },
+      completeReviewCheckRun: completeSpy,
+      async createIssueComment(_o, _r, _n, body) {
+        summaryBodies.push(body);
+        return { id: "4001", body, userLogin: "reviewpilot[bot]" };
+      }
+    };
+
+    const processor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: { forInstallation: () => client },
+      aiReviewer: null,
+      logger: {
+        warn: (meta, message) => warnings.push({ meta, message })
+      },
+      reviewOptions: {
+        enableTypeCheck: false,
+        enableAstContext: false
+      }
+    });
+
+    await processor.processPullRequestReview(payload, {
+      jobId,
+      attemptsMade: 0
+    });
+
+    const job = await persistence.reviewJobs.findByJobId(jobId);
+    expect(job?.status).toBe("COMPLETED");
+    expect(summaryBodies).toHaveLength(1);
+    expect(completeSpy).not.toHaveBeenCalled();
+    expect(
+      warnings.some((w) =>
+        w.message.includes("Failed to create GitHub Check Run")
+      )
+    ).toBe(true);
+  });
+
+  it("logs a warning without failing a COMPLETED job when Check Run completion fails", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const sha = "cccccccccccccccccccccccccccccccccccccccc";
+    const payload = makePayload(sha);
+    const jobId = buildPrReviewJobId(payload);
+    await persistence.reviewJobs.create({
+      jobId,
+      installationId: payload.installationId,
+      repositoryId: payload.repositoryId,
+      repositoryOwner: payload.repositoryOwner,
+      repositoryName: payload.repositoryName,
+      pullRequestNumber: payload.pullRequestNumber,
+      baseSha: payload.baseSha,
+      headSha: payload.headSha,
+      status: "QUEUED"
+    });
+
+    const baseFactory = makeGitHubFactory({
+      initialHeadSha: sha,
+      diff: [
+        "diff --git a/src/example.ts b/src/example.ts",
+        "--- a/src/example.ts",
+        "+++ b/src/example.ts",
+        "@@ -1 +1,2 @@",
+        " export const ok = true;",
+        "+export const next = 1;"
+      ].join("\n"),
+      files: {
+        "src/example.ts": "export const ok = true;\nexport const next = 1;\n"
+      }
+    });
+    const baseClient = baseFactory.forInstallation(700);
+    const warnings: Array<{ meta: Record<string, unknown>; message: string }> =
+      [];
+
+    const client: GitHubInstallationClient = {
+      ...baseClient,
+      async startReviewCheckRun() {
+        return 88;
+      },
+      async completeReviewCheckRun() {
+        throw new GitHubApiError({
+          message: "Checks API temporary outage",
+          status: 500,
+          code: "API_ERROR"
+        });
+      },
+      async createIssueComment(_o, _r, _n, body) {
+        return { id: "4002", body, userLogin: "reviewpilot[bot]" };
+      }
+    };
+
+    const processor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: { forInstallation: () => client },
+      aiReviewer: null,
+      logger: {
+        warn: (meta, message) => warnings.push({ meta, message })
+      },
+      reviewOptions: {
+        enableTypeCheck: false,
+        enableAstContext: false
+      }
+    });
+
+    await processor.processPullRequestReview(payload, {
+      jobId,
+      attemptsMade: 0
+    });
+
+    const job = await persistence.reviewJobs.findByJobId(jobId);
+    expect(job?.status).toBe("COMPLETED");
+    expect(
+      warnings.some((w) =>
+        w.message.includes("Failed to update GitHub Check Run")
+      )
+    ).toBe(true);
+  });
+
+  it("cancels Check Run and marks job SUPERSEDED when PR head SHA changes before comment publication", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const oldSha = "dddddddddddddddddddddddddddddddddddddddd";
+    const newSha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const payload = makePayload(oldSha);
+    const jobId = buildPrReviewJobId(payload);
+    await persistence.reviewJobs.create({
+      jobId,
+      installationId: payload.installationId,
+      repositoryId: payload.repositoryId,
+      repositoryOwner: payload.repositoryOwner,
+      repositoryName: payload.repositoryName,
+      pullRequestNumber: payload.pullRequestNumber,
+      baseSha: payload.baseSha,
+      headSha: oldSha,
+      status: "QUEUED"
+    });
+
+    const baseFactory = makeGitHubFactory({
+      initialHeadSha: oldSha,
+      diff: [
+        "diff --git a/src/example.ts b/src/example.ts",
+        "--- a/src/example.ts",
+        "+++ b/src/example.ts",
+        "@@ -1 +1,2 @@",
+        " export const ok = true;",
+        "+export const bad = eval('x');"
+      ].join("\n"),
+      files: {
+        "src/example.ts": "export const ok = true;\nexport const bad = eval('x');\n"
+      }
+    });
+    const baseClient = baseFactory.forInstallation(700);
+    let headShaChecks = 0;
+    const checkUpdates: Array<{
+      conclusion: string;
+      title: string;
+      summary: string;
+    }> = [];
+    const createCommentSpy = vi.fn(async () => ({
+      id: "5001",
+      body: "should not post",
+      userLogin: "reviewpilot[bot]"
+    }));
+
+    const client: GitHubInstallationClient = {
+      ...baseClient,
+      async getPullRequestHeadSha() {
+        headShaChecks += 1;
+        return {
+          headSha: headShaChecks >= 2 ? newSha : oldSha,
+          baseSha: payload.baseSha,
+          state: "open"
+        };
+      },
+      async startReviewCheckRun() {
+        return 99;
+      },
+      async completeReviewCheckRun(_o, _r, _id, params) {
+        checkUpdates.push(params);
+      },
+      createIssueComment: createCommentSpy
+    };
+
+    const processor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: { forInstallation: () => client },
+      aiReviewer: null,
+      reviewOptions: {
+        enableTypeCheck: false,
+        enableAstContext: false
+      }
+    });
+
+    await processor.processPullRequestReview(payload, {
+      jobId,
+      attemptsMade: 0
+    });
+
+    const job = await persistence.reviewJobs.findByJobId(jobId);
+    expect(job?.status).toBe("SUPERSEDED");
+    expect(createCommentSpy).not.toHaveBeenCalled();
+    expect(checkUpdates).toHaveLength(1);
+    expect(checkUpdates[0]).toMatchObject({
+      conclusion: "cancelled",
+      title: "Review superseded"
+    });
+  });
+
+  it("handles installation and installation_repositories lifecycle webhook jobs", async () => {
+    const db = createWorkerMockPrisma();
+    const persistence = createPersistenceUnit(db.prisma);
+    const processor = createReviewWorkerProcessor({
+      persistence,
+      githubClientFactory: makeGitHubFactory({
+        initialHeadSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }),
+      aiReviewer: null
+    });
+
+    const ctx = { jobId: "lifecycle-1", attemptsMade: 0 };
+    const receivedAt = new Date().toISOString();
+
+    await processor.processInstallationLifecycle!(
+      {
+        jobType: "installation_lifecycle",
+        deliveryId: "d-inst-created",
+        event: "installation",
+        action: "created",
+        installationId: 700,
+        accountLogin: "Chandana-2024",
+        receivedAt
+      },
+      ctx
+    );
+    expect(
+      (await persistence.installations.findByInstallationId(700))?.status
+    ).toBe("ACTIVE");
+
+    await processor.processInstallationLifecycle!(
+      {
+        jobType: "installation_lifecycle",
+        deliveryId: "d-inst-suspend",
+        event: "installation",
+        action: "suspend",
+        installationId: 700,
+        receivedAt
+      },
+      ctx
+    );
+    expect(
+      (await persistence.installations.findByInstallationId(700))?.status
+    ).toBe("SUSPENDED");
+
+    await processor.processInstallationLifecycle!(
+      {
+        jobType: "installation_lifecycle",
+        deliveryId: "d-inst-unsuspend",
+        event: "installation",
+        action: "unsuspend",
+        installationId: 700,
+        receivedAt
+      },
+      ctx
+    );
+    expect(
+      (await persistence.installations.findByInstallationId(700))?.status
+    ).toBe("ACTIVE");
+
+    await processor.processInstallationLifecycle!(
+      {
+        jobType: "installation_lifecycle",
+        deliveryId: "d-inst-deleted",
+        event: "installation",
+        action: "deleted",
+        installationId: 700,
+        receivedAt
+      },
+      ctx
+    );
+    expect(
+      (await persistence.installations.findByInstallationId(700))?.status
+    ).toBe("DELETED");
+
+    // installation_repositories added/removed should be accepted cleanly without mutating installation status
+    await processor.processInstallationLifecycle!(
+      {
+        jobType: "installation_lifecycle",
+        deliveryId: "d-inst-repo-added",
+        event: "installation_repositories",
+        action: "added",
+        installationId: 700,
+        repositoriesAdded: [
+          { id: 2003, name: "demo", fullName: "Chandana-2024/demo" }
+        ],
+        receivedAt
+      },
+      ctx
+    );
+    expect(
+      (await persistence.installations.findByInstallationId(700))?.status
+    ).toBe("DELETED");
   });
 });
 

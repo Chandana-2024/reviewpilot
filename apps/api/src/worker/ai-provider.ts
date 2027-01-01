@@ -1,4 +1,13 @@
 import {
+  createLlmResponseCache,
+  loadLlmConfigFromEnv,
+  resolveLlmProvider,
+  type LlmProvider,
+  type LlmResponseCache,
+  type LlmUsageEvent
+} from "../llm/index.js";
+import type { AdditionalContextSnippet } from "../ai-verifier.js";
+import {
   redactWorkerSecrets,
   type AiFileReviewer,
   type WorkerLogger
@@ -11,9 +20,17 @@ const TEST_FILE_REGEX =
 
 export interface CreateAiFileReviewerOptions {
   apiKey?: string | undefined;
+  provider?: LlmProvider | undefined;
+  detectorModel?: string | undefined;
+  verifierModel?: string | undefined;
+  cache?: LlmResponseCache<string> | null | undefined;
+  loadAdditionalContext?:
+    | ((requestedItems: string[]) => Promise<AdditionalContextSnippet[]>)
+    | undefined;
   logger?: WorkerLogger | undefined;
   maxFileChars?: number | undefined;
   skipTestFiles?: boolean | undefined;
+  onUsage?: ((event: LlmUsageEvent) => void) | undefined;
 }
 
 export interface PrAiBudgetOptions {
@@ -28,7 +45,7 @@ function isFatalOrRateLimitAiError(message: string): boolean {
 
 /**
  * Wrap an AiFileReviewer with per-PR call budgeting and rate-limit short-circuiting
- * so very large PRs never exhaust Groq quotas or BullMQ worker lock timeouts.
+ * so very large PRs never exhaust LLM quotas or BullMQ worker lock timeouts.
  */
 export function createPrBudgetedAiReviewer(
   inner: AiFileReviewer,
@@ -71,22 +88,39 @@ export function createPrBudgetedAiReviewer(
 }
 
 /**
- * Reuse the existing Phase 1/2 Groq detector, evidence validator, and AI verifier.
- * Returns `undefined` when GROQ_API_KEY is unconfigured so reviewRepositoryDiff
- * records `aiReviewStatus: "skipped"` and completes deterministic checks cleanly.
- * Temporary AI provider errors degrade safely to `aiReviewStatus: "unavailable"`.
+ * Provider-agnostic AI diff reviewer factory (defaults to Groq when GROQ_API_KEY is set).
+ * Returns `undefined` when no explicit provider or GROQ_API_KEY is configured so
+ * reviewRepositoryDiff records `aiReviewStatus: "skipped"` and completes deterministic checks.
  */
 export function createGroqDiffAiReviewer(
   options?: CreateAiFileReviewerOptions
 ): AiFileReviewer | undefined {
+  const llmConfig = loadLlmConfigFromEnv();
+  const explicitProvider = options?.provider;
   const apiKey =
     options?.apiKey !== undefined
       ? options.apiKey.trim()
       : process.env.GROQ_API_KEY?.trim();
 
-  if (!apiKey) {
+  if (!explicitProvider && !apiKey) {
     return undefined;
   }
+
+  const provider =
+    explicitProvider ??
+    resolveLlmProvider(llmConfig.provider, { apiKey });
+  const detectorModel = options?.detectorModel?.trim() || llmConfig.detectorModel;
+  const verifierModel = options?.verifierModel?.trim() || llmConfig.verifierModel;
+  const cache =
+    options?.cache === null
+      ? undefined
+      : (options?.cache ??
+        (llmConfig.cacheEnabled
+          ? createLlmResponseCache<string>({
+              ttlMs: llmConfig.cacheTtlMs,
+              maxEntries: llmConfig.cacheMaxEntries
+            })
+          : undefined));
 
   const maxFileChars = Math.max(
     1000,
@@ -119,7 +153,13 @@ export function createGroqDiffAiReviewer(
           import("../ai-verifier.js")
         ]);
 
-      const rawAi = await reviewWithAi(filename, code, { contextPackage });
+      const rawAi = await reviewWithAi(filename, code, {
+        contextPackage,
+        provider,
+        model: detectorModel,
+        cache,
+        onUsage: options?.onUsage
+      });
       const validated = validateAiEvidence(rawAi, code);
 
       if (validated.accepted.length === 0) {
@@ -130,13 +170,25 @@ export function createGroqDiffAiReviewer(
         };
       }
 
-      const verified = await verifyAiFindings(validated.accepted, code);
-      if (
-        verified.length > 0 &&
-        verified.every((f) => f.verificationStatus === "unavailable")
-      ) {
+      const verified = await verifyAiFindings(validated.accepted, code, {
+        provider,
+        model: verifierModel,
+        cache,
+        contextPackage,
+        loadAdditionalContext: options?.loadAdditionalContext,
+        onUsage: options?.onUsage
+      });
+
+      const unavailableCount = verified.filter(
+        (f) => f.verificationStatus === "unavailable"
+      ).length;
+      if (unavailableCount > 0) {
+        const firstReason = verified.find(
+          (f) => f.verificationStatus === "unavailable" && f.rejectionReason
+        )?.rejectionReason;
         const reason = redactWorkerSecrets(
-          verified[0]?.rejectionReason ?? "AI verification unavailable."
+          firstReason ??
+            `AI verification unavailable for ${unavailableCount} finding(s).`
         );
         return {
           status: "unavailable",
@@ -146,11 +198,17 @@ export function createGroqDiffAiReviewer(
       }
 
       const kept = verified.filter((f) => f.verificationStatus === "verified");
+      const uncertainCount = verified.filter(
+        (f) => f.verificationStatus === "uncertain"
+      ).length;
 
       return {
         status: "completed",
         findings: kept,
-        message: `Verified ${kept.length} AI finding(s).`
+        message:
+          uncertainCount > 0
+            ? `Verified ${kept.length} AI finding(s); ${uncertainCount} uncertain finding(s) withheld pending more context.`
+            : `Verified ${kept.length} AI finding(s).`
       };
     } catch (error) {
       const rawMsg = error instanceof Error ? error.message : String(error);

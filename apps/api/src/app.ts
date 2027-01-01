@@ -1,4 +1,8 @@
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, {
+  LogController,
+  type FastifyInstance,
+  type FastifyRequest
+} from "fastify";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
 import { z } from "zod";
@@ -45,8 +49,10 @@ import {
   registerDashboardRoutes,
   type DashboardGitHubClientFactory
 } from "./auth/dashboard-routes.js";
+import { resolveApiSecurityConfig } from "./auth/security-config.js";
 
 export interface BuildAppOptions {
+  env?: NodeJS.ProcessEnv | undefined;
   reviewOptions?: ReviewOptions | undefined;
   webhookOptions?: GitHubWebhookPluginOptions | undefined;
   persistence?: PersistenceUnit | undefined;
@@ -55,8 +61,76 @@ export interface BuildAppOptions {
   githubClientFactory?: DashboardGitHubClientFactory | undefined;
 }
 
+const MANUAL_REVIEW_PATHS = new Set(["/api/review", "/api/review/diff"]);
+
+function isManualReviewRequest(request: FastifyRequest): boolean {
+  const routePattern = request.routeOptions?.url;
+  if (routePattern && MANUAL_REVIEW_PATHS.has(routePattern)) {
+    return true;
+  }
+  const rawPath = (request.url.split("?")[0] ?? "").split("#")[0] ?? "";
+  let decoded = rawPath;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    return false;
+  }
+  const normalized = decoded.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+  return MANUAL_REVIEW_PATHS.has(normalized);
+}
+
 const MAX_DIFF_FILES = 200;
 const MAX_DIFF_SNAPSHOT_BYTES = 900 * 1024;
+const FILE_LINE_LIMIT_ERROR_REGEX = /^File has \d+ lines; maximum is \d+\.$/;
+
+function redactAiError(message: string): string {
+  return message
+    .replace(/gsk_[A-Za-z0-9_-]+/g, "[REDACTED]")
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, "[REDACTED]")
+    .replace(/gh[pousr]_[A-Za-z0-9]{10,}/g, "[REDACTED]")
+    .replace(/github_pat_[A-Za-z0-9_]{10,}/g, "[REDACTED]")
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
+    .replace(/(postgres(?:ql)?:\/\/[^:/?#\s]+:)[^@/?#\s]+@/gi, "$1[REDACTED]@")
+    .replace(/(redis(?:s)?:\/\/[^@/?#\s]*:)[^@/?#\s]+@/gi, "$1[REDACTED]@");
+}
+
+function summarizeVerificationResults<
+  T extends { verificationStatus?: string | undefined; rejectionReason?: string | undefined }
+>(verified: readonly T[]): {
+  verifiedFindings: T[];
+  uncertainCount: number;
+  unavailableCount: number;
+  firstUnavailableReason?: string | undefined;
+} {
+  const verifiedFindings: T[] = [];
+  let uncertainCount = 0;
+  let unavailableCount = 0;
+  let firstUnavailableReason: string | undefined;
+
+  for (const finding of verified) {
+    if (finding.verificationStatus === "unavailable") {
+      unavailableCount += 1;
+      if (!firstUnavailableReason && finding.rejectionReason) {
+        firstUnavailableReason = redactAiError(finding.rejectionReason);
+      }
+      continue;
+    }
+    if (finding.verificationStatus === "uncertain") {
+      uncertainCount += 1;
+      continue;
+    }
+    if (finding.verificationStatus === "verified") {
+      verifiedFindings.push(finding);
+    }
+  }
+
+  return {
+    verifiedFindings,
+    uncertainCount,
+    unavailableCount,
+    ...(firstUnavailableReason ? { firstUnavailableReason } : {})
+  };
+}
 
 const SafeRepoPathKeySchema = z
   .string()
@@ -128,15 +202,20 @@ function getEffectiveReviewOptions(
 export async function buildApp(
   options?: BuildAppOptions
 ): Promise<FastifyInstance> {
+  const env = options?.env ?? process.env;
+  const securityConfig = resolveApiSecurityConfig(env, {
+    hasSessionRepository: Boolean(options?.dashboardSessionRepository)
+  });
+
   const app = Fastify({
-    logger: { level: process.env.NODE_ENV === "production" ? "info" : "warn" },
+    logger: { level: securityConfig.isProduction ? "info" : "warn" },
     bodyLimit: 256 * 1024,
-    disableRequestLogging: true
+    logController: new LogController({ disableRequestLogging: true })
   });
 
   await app.register(cors, {
-    origin: process.env.WEB_ORIGIN ?? "http://localhost:5173",
-    methods: ["GET", "POST"],
+    origin: securityConfig.corsOrigin,
+    methods: ["GET", "POST", "PUT"],
     credentials: true
   });
 
@@ -152,7 +231,7 @@ export async function buildApp(
   let ownedQueueManager: ReviewQueueManager | undefined;
   let persistence = options?.persistence;
   let sessionRepository = options?.dashboardSessionRepository;
-  const dbConfig = loadDatabaseConfigFromEnv();
+  const dbConfig = loadDatabaseConfigFromEnv(env);
 
   if (dbConfig && (!persistence || !sessionRepository)) {
     const prisma = createPrismaClient(dbConfig);
@@ -167,13 +246,22 @@ export async function buildApp(
     }
   }
 
+  if (securityConfig.requireManualReviewAuth && !sessionRepository) {
+    await ownedPersistence?.close();
+    await ownedSessionPrisma?.$disconnect();
+    await app.close();
+    throw new Error(
+      "Manual review authentication is required, but session storage could not be initialized."
+    );
+  }
+
   let githubClientFactory = options?.githubClientFactory;
   const hasGitHubAppConfig = Boolean(
-    process.env.GITHUB_APP_ID?.trim() ||
-      process.env.GITHUB_PRIVATE_KEY?.trim()
+    env.GITHUB_APP_ID?.trim() ||
+      env.GITHUB_PRIVATE_KEY?.trim()
   );
   if (!githubClientFactory && hasGitHubAppConfig) {
-    const appConfig = loadGitHubAppConfigFromEnv();
+    const appConfig = loadGitHubAppConfigFromEnv(env);
     githubClientFactory = createGitHubClientFactory(
       createGitHubAppAuth(appConfig)
     );
@@ -196,7 +284,7 @@ export async function buildApp(
           eventHandler: createQueueWebhookHandler(options.queueManager)
         };
       } else {
-        const queueConfig = loadQueueConfigFromEnv();
+        const queueConfig = loadQueueConfigFromEnv(env);
         if (queueConfig) {
           ownedQueueManager = createReviewQueueManager(queueConfig, {
             onRedisError: (safeMessage) => {
@@ -212,6 +300,60 @@ export async function buildApp(
     }
   }
 
+  const readinessQueueManager = options?.queueManager ?? ownedQueueManager;
+
+  // Readiness probe verifies configured PostgreSQL and Redis dependencies
+  // without exposing secrets, URLs, or internal stack traces.
+  app.get(
+    "/ready",
+    { config: { rateLimit: { max: 120, timeWindow: "1 minute" } } },
+    async (_request, reply) => {
+      const checks: {
+        database: "ok" | "error" | "not_configured";
+        redis: "ok" | "error" | "not_configured";
+      } = {
+        database: "not_configured",
+        redis: "not_configured"
+      };
+      let queueCounts: {
+        review: Record<string, number>;
+        lifecycle: Record<string, number>;
+      } | null = null;
+      let ready = true;
+
+      if (persistence) {
+        try {
+          await persistence.verifyReady();
+          checks.database = "ok";
+        } catch {
+          checks.database = "error";
+          ready = false;
+        }
+      }
+
+      if (readinessQueueManager) {
+        try {
+          await readinessQueueManager.verifyReady();
+          checks.redis = "ok";
+          try {
+            queueCounts = await readinessQueueManager.getQueueCounts();
+          } catch {
+            // Queue count telemetry failure does not flip readiness if ping succeeded.
+          }
+        } catch {
+          checks.redis = "error";
+          ready = false;
+        }
+      }
+
+      return reply.code(ready ? 200 : 503).send({
+        status: ready ? "ready" : "not_ready",
+        checks,
+        ...(queueCounts ? { queues: queueCounts } : {})
+      });
+    }
+  );
+
   if (ownedPersistence || ownedSessionPrisma || ownedQueueManager) {
     app.addHook("onClose", async () => {
       await ownedPersistence?.close();
@@ -223,7 +365,7 @@ export async function buildApp(
   await app.register(githubWebhookPlugin, webhookOptions);
 
   if (sessionRepository) {
-    await registerDashboardAuthRoutes(app, { sessionRepository });
+    await registerDashboardAuthRoutes(app, { sessionRepository, env });
     if (persistence && githubClientFactory) {
       await registerDashboardRoutes(app, {
         sessionRepository,
@@ -259,8 +401,8 @@ export async function buildApp(
 
   app.addHook("preHandler", async (request, reply) => {
     if (
-      process.env.NODE_ENV !== "production" ||
-      !["/api/review", "/api/review/diff"].includes(request.url.split("?")[0] ?? "")
+      !securityConfig.requireManualReviewAuth ||
+      !isManualReviewRequest(request)
     ) {
       return;
     }
@@ -271,7 +413,11 @@ export async function buildApp(
     if (!session) {
       return reply.code(401).send({ error: "Authentication required." });
     }
-    if (request.method !== "GET" && !hasValidDashboardCsrfToken(request)) {
+    if (
+      request.method !== "GET" &&
+      request.method !== "HEAD" &&
+      !hasValidDashboardCsrfToken(request)
+    ) {
       return reply.code(403).send({ error: "Invalid CSRF token." });
     }
   });
@@ -342,14 +488,19 @@ export async function buildApp(
         const acceptedFindings = validationResult.accepted;
 
         let verifiedFindings: typeof acceptedFindings = [];
+        let verificationUncertainCount = 0;
+        let verificationUnavailableCount = 0;
+        let verificationUnavailableReason: string | undefined;
         if (acceptedFindings.length > 0) {
           const verified = await verifyAiFindings(
             acceptedFindings,
             parsed.data.code
           );
-          verifiedFindings = verified.filter(
-            (f) => f.verificationStatus === "verified"
-          );
+          const summary = summarizeVerificationResults(verified);
+          verifiedFindings = summary.verifiedFindings;
+          verificationUncertainCount = summary.uncertainCount;
+          verificationUnavailableCount = summary.unavailableCount;
+          verificationUnavailableReason = summary.firstUnavailableReason;
         }
 
         const { aiAddedCount, ...finalized } = finalizeReview(
@@ -363,19 +514,42 @@ export async function buildApp(
           reviewOptions
         );
 
+        if (verificationUnavailableCount > 0) {
+          request.log.warn(
+            {
+              unavailableCount: verificationUnavailableCount,
+              ...(verificationUnavailableReason
+                ? { aiError: verificationUnavailableReason }
+                : {})
+            },
+            "AI verification unavailable for one or more findings."
+          );
+
+          const message =
+            verifiedFindings.length > 0
+              ? `AI verification was unavailable for ${verificationUnavailableCount} finding(s). Added ${aiAddedCount} verified finding(s).`
+              : "AI verification could not complete. Showing deterministic findings only.";
+
+          return reply.code(200).send({
+            ...finalized,
+            aiReviewStatus: "unavailable",
+            aiReviewMessage: message
+          });
+        }
+
         return reply.code(200).send({
           ...finalized,
           aiReviewStatus: "completed",
-          aiReviewMessage: `AI review completed. Added ${aiAddedCount} verified finding(s).`
+          aiReviewMessage:
+            verificationUncertainCount > 0
+              ? `AI review completed. Added ${aiAddedCount} verified finding(s); ${verificationUncertainCount} uncertain finding(s) withheld.`
+              : `AI review completed. Added ${aiAddedCount} verified finding(s).`
         });
       } catch (error) {
         const errorMessage =
           error instanceof Error ? error.message : String(error);
 
-        const safeMessage = errorMessage.replace(
-          /gsk_[A-Za-z0-9_-]+/g,
-          "[REDACTED]"
-        );
+        const safeMessage = redactAiError(errorMessage);
 
         request.log.warn(
           { aiError: safeMessage },
@@ -403,7 +577,14 @@ export async function buildApp(
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Review failed";
-      return reply.code(400).send({ error: message });
+      if (FILE_LINE_LIMIT_ERROR_REGEX.test(message)) {
+        return reply.code(400).send({ error: message });
+      }
+      request.log.error(
+        { err: redactAiError(message) },
+        "Unexpected error during single-file review."
+      );
+      return reply.code(500).send({ error: "Internal server error" });
     }
   });
 
@@ -497,21 +678,40 @@ export async function buildApp(
                       validated.accepted,
                       code
                     );
-                    const kept = verified.filter(
-                      (f) => f.verificationStatus === "verified"
-                    );
+                    const verificationSummary =
+                      summarizeVerificationResults(verified);
+                    if (verificationSummary.unavailableCount > 0) {
+                      const safeReason =
+                        verificationSummary.firstUnavailableReason ??
+                        `AI verification was unavailable for ${verificationSummary.unavailableCount} finding(s).`;
+                      request.log.warn(
+                        {
+                          filename,
+                          unavailableCount:
+                            verificationSummary.unavailableCount,
+                          aiError: safeReason
+                        },
+                        "AI verification unavailable for PR diff file; continuing with deterministic/other analyzers."
+                      );
+                      return {
+                        status: "unavailable",
+                        findings: [],
+                        message: safeReason
+                      };
+                    }
+                    const kept = verificationSummary.verifiedFindings;
                     return {
                       status: "completed",
                       findings: kept,
-                      message: `Verified ${kept.length} AI finding(s).`
+                      message:
+                        verificationSummary.uncertainCount > 0
+                          ? `Verified ${kept.length} AI finding(s); ${verificationSummary.uncertainCount} uncertain finding(s) withheld.`
+                          : `Verified ${kept.length} AI finding(s).`
                     };
                   } catch (error) {
                     const msg =
                       error instanceof Error ? error.message : String(error);
-                    const safeMsg = msg.replace(
-                      /gsk_[A-Za-z0-9_-]+/g,
-                      "[REDACTED]"
-                    );
+                    const safeMsg = redactAiError(msg);
                     request.log.warn(
                       { aiError: safeMsg, filename },
                       "AI diff review unavailable for file; continuing with deterministic/other analyzers."
@@ -537,7 +737,11 @@ export async function buildApp(
         }
         const message =
           error instanceof Error ? error.message : "PR diff review failed";
-        return reply.code(400).send({ error: message });
+        request.log.error(
+          { err: redactAiError(message) },
+          "Unexpected error during PR diff review."
+        );
+        return reply.code(500).send({ error: "Internal server error" });
       }
     }
   );
@@ -554,7 +758,7 @@ export async function buildApp(
     const message =
       error instanceof Error ? error.message : "Request failed";
 
-    request.log.warn({ err: message }, "Request failed");
+    request.log.warn({ err: redactAiError(message) }, "Request failed");
 
     if (statusCode === 413) {
       return reply.code(413).send({

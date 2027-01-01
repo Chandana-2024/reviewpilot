@@ -2,6 +2,15 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    networks:
+      - internal
+    mem_limit: 512m
+    cpus: 1.0
+    logging: &default_logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       POSTGRES_USER: reviewpilot
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
@@ -17,7 +26,12 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    networks:
+      - internal
+    mem_limit: 320m
+    cpus: 0.5
+    logging: *default_logging
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
     volumes:
       - reviewpilot_redis_data:/data
     healthcheck:
@@ -30,12 +44,26 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.api
+      target: runtime-api
     restart: unless-stopped
+    networks:
+      - internal
+      - default
+    mem_limit: 512m
+    cpus: 1.0
+    logging: *default_logging
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment: &app_environment
-      NODE_ENV: ${NODE_ENV:-development}
+      NODE_ENV: ${NODE_ENV:-production}
       HOST: 0.0.0.0
       PORT: 3001
-      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:8080}
+      WEB_ORIGIN: ${WEB_ORIGIN:-}
       DATABASE_URL: ${DATABASE_URL:-postgresql://reviewpilot:${POSTGRES_PASSWORD}@postgres:5432/reviewpilot?schema=public}
       REDIS_URL: redis://redis:6379
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
@@ -43,16 +71,23 @@ services:
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
-      GITHUB_OAUTH_CALLBACK_URL: ${GITHUB_OAUTH_CALLBACK_URL:-http://localhost:8080/api/auth/github/callback}
+      GITHUB_OAUTH_CALLBACK_URL: ${GITHUB_OAUTH_CALLBACK_URL:-}
       GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
       GITHUB_API_URL: ${GITHUB_API_URL:-}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
-      REVIEWPILOT_DOCKER_EXECUTABLE: docker
-    group_add:
-      - "${DOCKER_GID:-998}"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      REVIEW_ALLOW_LOCAL_DOCKER_ANALYZERS: "false"
+      REVIEW_ENABLE_SEMGREP: ${REVIEW_ENABLE_SEMGREP:-false}
+      REVIEW_ENABLE_GITLEAKS: ${REVIEW_ENABLE_GITLEAKS:-false}
+      REVIEW_ENABLE_NPM_AUDIT: ${REVIEW_ENABLE_NPM_AUDIT:-false}
+      REVIEW_ENABLE_OSV_SCANNER: ${REVIEW_ENABLE_OSV_SCANNER:-false}
+      REVIEW_ANALYZER_TIMEOUT_MS: ${REVIEW_ANALYZER_TIMEOUT_MS:-}
+      REVIEW_SEMGREP_CONFIG: ${REVIEW_SEMGREP_CONFIG:-}
+      REVIEW_SEMGREP_RULES_DIR: ${REVIEW_SEMGREP_RULES_DIR:-}
+      REVIEW_OSV_DB_DIR: ${REVIEW_OSV_DB_DIR:-}
+      REVIEW_NPM_CACHE_DIR: ${REVIEW_NPM_CACHE_DIR:-}
+      REVIEW_NPM_AUDIT_OFFLINE: ${REVIEW_NPM_AUDIT_OFFLINE:-true}
+      REVIEW_OSV_SCANNER_OFFLINE: ${REVIEW_OSV_SCANNER_OFFLINE:-true}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -74,22 +109,44 @@ services:
       context: .
       dockerfile: Dockerfile.api
       target: migrate
+    networks:
+      - internal
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://reviewpilot:${POSTGRES_PASSWORD}@postgres:5432/reviewpilot?schema=public}
     depends_on:
       postgres:
         condition: service_healthy
 
+  # Internal background worker (no published ports). External analyzers execute
+  # inside ephemeral --network none containers using optional read-only offline
+  # rule/advisory DB mounts; see docs/sandbox-runner-architecture.md for dedicated
+  # production sandbox-runner host isolation (gVisor/Firecracker/DinD).
   worker:
     build:
       context: .
       dockerfile: Dockerfile.api
+      target: runtime-worker
     profiles: ["github"]
     restart: unless-stopped
+    networks:
+      - internal
+      - default
+    mem_limit: 1024m
+    cpus: 1.5
+    logging: *default_logging
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     group_add:
       - "${DOCKER_GID:-998}"
     environment:
       <<: *app_environment
+      REVIEW_ALLOW_LOCAL_DOCKER_ANALYZERS: "true"
+      REVIEWPILOT_DOCKER_EXECUTABLE: docker
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
     command: ["npm", "run", "start:worker", "--workspace", "@review-bot/api"]
     volumes:
@@ -103,6 +160,20 @@ services:
       context: .
       dockerfile: Dockerfile.web
     restart: unless-stopped
+    networks:
+      - default
+    mem_limit: 128m
+    cpus: 0.5
+    logging: *default_logging
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+      - /var/cache/nginx:rw,noexec,nosuid,size=16m
+      - /var/run:rw,noexec,nosuid,size=4m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:${WEB_PORT:-8080}:8080"
     depends_on:
@@ -117,3 +188,8 @@ services:
 volumes:
   reviewpilot_postgres_data:
   reviewpilot_redis_data:
+
+networks:
+  internal:
+    internal: true
+  default:

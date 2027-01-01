@@ -531,4 +531,239 @@ describe("GitHub Octokit client wrapper", () => {
     expect(createIssueCommentCalls).toBe(3);
     expect(sleepMock).not.toHaveBeenCalled();
   });
+
+  it("extracts app identity and comment author metadata and handles malformed GitHub API responses safely", async () => {
+    const mockOctokit: OctokitLike = {
+      rest: {
+        apps: {
+          getInstallation: vi
+            .fn()
+            .mockResolvedValueOnce({
+              data: {
+                id: 500,
+                app_id: 9876,
+                app_slug: "reviewpilot",
+                account: { login: "org-name", type: "Organization" },
+                permissions: { pull_requests: "write" }
+              }
+            })
+            .mockResolvedValueOnce({ data: null })
+        },
+        repos: { get: vi.fn(), getContent: vi.fn() },
+        pulls: {
+          get: vi.fn(),
+          listReviewComments: vi
+            .fn()
+            .mockResolvedValueOnce({
+              data: [
+                null,
+                { id: "not-a-number", body: "skip me" },
+                {
+                  id: 101,
+                  path: "src/a.ts",
+                  line: 2,
+                  original_line: 2,
+                  body: "Bot comment",
+                  commit_id: "abc",
+                  user: { login: "reviewpilot[bot]", type: "Bot" },
+                  performed_via_github_app: { id: 9876, slug: "reviewpilot" }
+                },
+                {
+                  id: 102,
+                  path: "src/a.ts",
+                  line: 3,
+                  body: 12345,
+                  user: "unexpected-string"
+                }
+              ]
+            })
+            .mockResolvedValueOnce({ data: { message: "not-an-array" } }),
+          createReviewComment: vi.fn(async () => ({
+            data: { id: null, body: "broken" }
+          }))
+        },
+        issues: {
+          listComments: vi
+            .fn()
+            .mockResolvedValueOnce({
+              data: [
+                {
+                  id: 201,
+                  body: "Summary",
+                  user: { login: "reviewpilot[bot]", type: "Bot" },
+                  performed_via_github_app: { id: 9876, slug: "reviewpilot" }
+                },
+                {
+                  id: 202,
+                  body: "Ghost user",
+                  user: null
+                }
+              ]
+            })
+            .mockResolvedValueOnce({ data: "unexpected" }),
+          createComment: vi.fn(async () => ({ data: {} })),
+          updateComment: vi.fn()
+        }
+      }
+    };
+
+    const factory = createGitHubClientFactory(setupMockAuth(), {
+      octokitFactory: () => mockOctokit
+    });
+    const gh = factory.forInstallation(500);
+
+    const inst = await gh.getInstallation();
+    expect(inst.appId).toBe(9876);
+    expect(inst.appSlug).toBe("reviewpilot");
+
+    const malformedInst = await gh.getInstallation();
+    expect(malformedInst.appId).toBeNull();
+    expect(malformedInst.appSlug).toBeNull();
+
+    const inline = await gh.listPullRequestReviewComments("org", "repo", 1);
+    expect(inline).toEqual([
+      {
+        id: "101",
+        path: "src/a.ts",
+        line: 2,
+        originalLine: 2,
+        body: "Bot comment",
+        commitId: "abc",
+        userLogin: "reviewpilot[bot]",
+        userType: "Bot",
+        performedViaGitHubAppId: 9876,
+        performedViaGitHubAppSlug: "reviewpilot"
+      },
+      {
+        id: "102",
+        path: "src/a.ts",
+        line: 3,
+        originalLine: null,
+        body: "",
+        commitId: null,
+        userLogin: null,
+        userType: null,
+        performedViaGitHubAppId: null,
+        performedViaGitHubAppSlug: null
+      }
+    ]);
+
+    await expect(
+      gh.listPullRequestReviewComments("org", "repo", 1)
+    ).rejects.toMatchObject({
+      name: "GitHubApiError",
+      status: 502,
+      code: "API_ERROR"
+    });
+
+    const issues = await gh.listIssueComments("org", "repo", 1);
+    expect(issues).toEqual([
+      {
+        id: "201",
+        body: "Summary",
+        userLogin: "reviewpilot[bot]",
+        userType: "Bot",
+        performedViaGitHubAppId: 9876,
+        performedViaGitHubAppSlug: "reviewpilot"
+      },
+      {
+        id: "202",
+        body: "Ghost user",
+        userLogin: null,
+        userType: null,
+        performedViaGitHubAppId: null,
+        performedViaGitHubAppSlug: null
+      }
+    ]);
+
+    await expect(
+      gh.listIssueComments("org", "repo", 1)
+    ).rejects.toMatchObject({
+      name: "GitHubApiError",
+      status: 502,
+      code: "API_ERROR"
+    });
+
+    await expect(
+      gh.createPullRequestReviewComment("org", "repo", 1, {
+        commitId: "abc",
+        path: "src/a.ts",
+        line: 2,
+        side: "RIGHT",
+        body: "test"
+      })
+    ).rejects.toMatchObject({
+      name: "GitHubApiError",
+      status: 502,
+      code: "API_ERROR"
+    });
+
+    await expect(
+      gh.createIssueComment("org", "repo", 1, "test")
+    ).rejects.toMatchObject({
+      name: "GitHubApiError",
+      status: 502,
+      code: "API_ERROR"
+    });
+  });
+
+  it("fails fast without retrying on non-rate-limit 403 FORBIDDEN permission errors", async () => {
+    const checksCreate = vi.fn(async () => {
+      throw Object.assign(
+        new Error("Resource not accessible by integration"),
+        { status: 403 }
+      );
+    });
+    const createComment = vi.fn(async () => {
+      throw Object.assign(
+        new Error("Resource not accessible by integration"),
+        { status: 403 }
+      );
+    });
+
+    const mockOctokit: OctokitLike = {
+      rest: {
+        apps: { getInstallation: vi.fn() },
+        repos: { get: vi.fn(), getContent: vi.fn() },
+        pulls: { get: vi.fn() },
+        checks: { create: checksCreate, update: vi.fn() },
+        issues: {
+          listComments: vi.fn(),
+          createComment,
+          updateComment: vi.fn()
+        }
+      }
+    };
+
+    const sleepMock = vi.fn(async () => {});
+    const factory = createGitHubClientFactory(setupMockAuth(), {
+      maxRetries: 2,
+      sleep: sleepMock,
+      octokitFactory: () => mockOctokit
+    });
+    const gh = factory.forInstallation(500);
+
+    await expect(
+      gh.startReviewCheckRun!("org", "repo", {
+        headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        externalId: "job-1",
+        summary: "Checking"
+      })
+    ).rejects.toMatchObject({
+      name: "GitHubApiError",
+      status: 403,
+      code: "FORBIDDEN"
+    });
+    expect(checksCreate).toHaveBeenCalledTimes(1);
+
+    await expect(
+      gh.createIssueComment("org", "repo", 1, "Summary")
+    ).rejects.toMatchObject({
+      name: "GitHubApiError",
+      status: 403,
+      code: "FORBIDDEN"
+    });
+    expect(createComment).toHaveBeenCalledTimes(1);
+    expect(sleepMock).not.toHaveBeenCalled();
+  });
 });

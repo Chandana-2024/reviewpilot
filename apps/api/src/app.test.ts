@@ -236,4 +236,126 @@ describe("review API", () => {
     expect(mockValidateAiEvidence).not.toHaveBeenCalled();
     expect(mockVerifyAiFindings).not.toHaveBeenCalled();
   });
+
+  it("reports aiReviewStatus as unavailable when all AI verifications are unavailable", async () => {
+    vi.stubEnv("GROQ_API_KEY", "test-api-key");
+
+    const aiFinding = makeAiFinding();
+    mockReviewWithAi.mockResolvedValue([aiFinding]);
+    mockValidateAiEvidence.mockReturnValue({
+      accepted: [aiFinding],
+      ambiguous: [],
+      rejected: []
+    });
+    mockVerifyAiFindings.mockResolvedValue([
+      {
+        ...aiFinding,
+        verificationStatus: "unavailable",
+        rejectionReason: "Verifier timeout gsk_secret_token_123"
+      }
+    ]);
+
+    app = await buildApp();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/review",
+      payload: {
+        filename: "src/example.js",
+        code: "const value = 1;"
+      }
+    });
+
+    const body = response.json();
+    expect(response.statusCode).toBe(200);
+    expect(body.aiReviewStatus).toBe("unavailable");
+    expect(body.aiReviewMessage).toContain("could not complete");
+    expect(body.findings.some((f: Finding) => f.id === aiFinding.id)).toBe(
+      false
+    );
+  });
+
+  it("reports aiReviewStatus as unavailable when AI verification is partially unavailable", async () => {
+    vi.stubEnv("GROQ_API_KEY", "test-api-key");
+
+    const first = makeAiFinding();
+    const second: Finding = {
+      ...makeAiFinding(),
+      id: "ai-TEST-2",
+      ruleId: "AI-TEST-002",
+      line: 2
+    };
+
+    mockReviewWithAi.mockResolvedValue([first, second]);
+    mockValidateAiEvidence.mockReturnValue({
+      accepted: [first, second],
+      ambiguous: [],
+      rejected: []
+    });
+    mockVerifyAiFindings.mockResolvedValue([
+      { ...first, verificationStatus: "verified" },
+      {
+        ...second,
+        verificationStatus: "unavailable",
+        rejectionReason: "Duplicate verification ID"
+      }
+    ]);
+
+    app = await buildApp();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/review",
+      payload: {
+        filename: "src/example.js",
+        code: "const value = 1;\nconst other = 2;"
+      }
+    });
+
+    const body = response.json();
+    expect(response.statusCode).toBe(200);
+    expect(body.aiReviewStatus).toBe("unavailable");
+    expect(body.aiReviewMessage).toContain("unavailable for 1 finding");
+    expect(body.findings.some((f: Finding) => f.id === first.id)).toBe(true);
+    expect(body.findings.some((f: Finding) => f.id === second.id)).toBe(false);
+  });
+
+  it("returns HTTP 400 when a file exceeds the line limit", async () => {
+    app = await buildApp();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/review",
+      payload: {
+        filename: "src/large.js",
+        code: Array.from({ length: 2001 }, () => "const x = 1;").join("\n")
+      }
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error).toMatch(/maximum is 2000/i);
+  });
+
+  it("returns HTTP 500 for unexpected internal errors without leaking details", async () => {
+    const brokenOptions = Object.defineProperty({}, "minConfidence", {
+      enumerable: true,
+      get() {
+        throw new Error("internal crash gsk_should_not_leak");
+      }
+    });
+
+    app = await buildApp({ reviewOptions: brokenOptions });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/review",
+      payload: {
+        filename: "src/example.js",
+        code: "const x = 1;"
+      }
+    });
+
+    expect(response.statusCode).toBe(500);
+    expect(response.json()).toEqual({ error: "Internal server error" });
+  });
 });

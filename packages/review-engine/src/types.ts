@@ -43,9 +43,37 @@ export type BlastRadiusLevel = z.infer<typeof BlastRadiusLevelSchema>;
 export const VerificationStatusSchema = z.enum([
   "verified",
   "rejected",
+  "uncertain",
   "unavailable"
 ]);
 export type VerificationStatus = z.infer<typeof VerificationStatusSchema>;
+
+export const LimitedConfidenceReasonCodeSchema = z.enum([
+  "missing_evidence",
+  "ai_unavailable",
+  "ai_skipped",
+  "analyzer_unavailable",
+  "analyzer_failed",
+  "typecheck_incomplete",
+  "snapshot_truncated",
+  "unmeasured_dimensions",
+  "uncertain_findings"
+]);
+export type LimitedConfidenceReasonCode = z.infer<
+  typeof LimitedConfidenceReasonCodeSchema
+>;
+
+export interface LimitedConfidenceReason {
+  code: LimitedConfidenceReasonCode;
+  source: string;
+  message: string;
+}
+
+export interface LimitedConfidenceNotice {
+  active: boolean;
+  reasons: LimitedConfidenceReason[];
+  summary: string;
+}
 
 export const FeedbackStateSchema = z.enum([
   "pending",
@@ -97,11 +125,13 @@ export const FindingSchema = z
     description: z.string().optional(),
     suggestion: z.string(),
     suggestedFix: z.string().optional(),
+    suggestedReplacement: z.string().optional(),
     source: FindingSourceSchema,
     category: z.string().min(1).optional(),
     blastRadius: BlastRadiusLevelSchema.optional(),
     verificationStatus: VerificationStatusSchema.optional(),
     rejectionReason: z.string().optional(),
+    requestedContext: z.array(z.string().min(1)).max(10).optional(),
     model: z.string().min(1).optional(),
     promptVersion: z.string().min(1).optional(),
     feedbackState: FeedbackStateSchema.optional(),
@@ -170,11 +200,13 @@ export interface Finding {
   description?: string | undefined;
   suggestion: string;
   suggestedFix?: string | undefined;
+  suggestedReplacement?: string | undefined;
   source: FindingSource;
   category?: string | undefined;
   blastRadius?: BlastRadiusLevel | undefined;
   verificationStatus?: VerificationStatus | undefined;
   rejectionReason?: string | undefined;
+  requestedContext?: string[] | undefined;
   model?: string | undefined;
   promptVersion?: string | undefined;
   feedbackState?: FeedbackState | undefined;
@@ -213,6 +245,7 @@ export interface ReviewResult {
   prRisk: PrRiskLevel;
   riskAssessment?: PrRiskAssessment | undefined;
   codeStrength?: CodeStrengthScore | undefined;
+  limitedConfidence?: LimitedConfidenceNotice | undefined;
   findingStats?: FindingPresentationStats | undefined;
   linesReviewed: number;
   limitations: string[];

@@ -38,8 +38,14 @@ export interface SemgrepConfig {
   enabled?: boolean | undefined;
   executable?: string | undefined;
   configRef?: string | undefined;
+  /** Absolute host/runner directory containing pre-fetched trusted Semgrep rules (mounted read-only at /rules). */
+  rulesDir?: string | undefined;
   timeoutMs?: number | undefined;
   runner?: CommandRunner | undefined;
+}
+
+function isRemoteSemgrepConfigRef(configRef: string): boolean {
+  return /^(?:p|r|s)\/|^https?:\/\//i.test(configRef.trim());
 }
 
 function normalizeSemgrepSeverity(raw?: string): Severity {
@@ -160,7 +166,20 @@ export async function runSemgrepAnalyzer(
   const runner = config?.runner ?? defaultCommandRunner;
   const executable = config?.executable ?? "semgrep";
   const timeoutMs = Math.max(500, config?.timeoutMs ?? 15000);
-  const configRef = config?.configRef ?? "p/security-audit";
+  const rulesDir = config?.rulesDir?.trim() || undefined;
+  const configRef =
+    config?.configRef?.trim() || (rulesDir ? "/rules" : "p/security-audit");
+
+  // Under strict --network none isolation, remote registry configs cannot be fetched.
+  if (!config?.runner && !rulesDir && isRemoteSemgrepConfigRef(configRef)) {
+    return {
+      analyzer: "semgrep",
+      status: "unavailable",
+      findings: [],
+      reason: `Semgrep runs with --network none and cannot fetch remote rules "${configRef}". Supply a local read-only rules directory via REVIEW_SEMGREP_RULES_DIR.`,
+      durationMs: Date.now() - startMs
+    };
+  }
 
   return withTempWorkspace(files, async (workspaceDir, writtenPaths) => {
     if (writtenPaths.length === 0) {
@@ -189,7 +208,12 @@ export async function runSemgrepAnalyzer(
       command: executable,
       args,
       cwd: workspaceDir,
-      timeoutMs
+      timeoutMs,
+      ...(rulesDir
+        ? {
+            offlineDataMounts: [{ source: rulesDir, target: "/rules" as const }]
+          }
+        : {})
     });
 
     if (res.notFound) {
@@ -209,6 +233,17 @@ export async function runSemgrepAnalyzer(
         status: "error",
         findings: [],
         reason: `Semgrep timed out after ${timeoutMs}ms.`,
+        durationMs: Date.now() - startMs
+      };
+    }
+
+    if (res.exitCode === null) {
+      return {
+        analyzer: "semgrep",
+        status: "error",
+        findings: [],
+        reason:
+          res.errorMessage ?? "Semgrep failed to execute without an exit code.",
         durationMs: Date.now() - startMs
       };
     }

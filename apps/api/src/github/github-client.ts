@@ -38,6 +38,19 @@ export interface OctokitLike {
         ref?: string;
       }): Promise<{ data: unknown }>;
     };
+    git?: {
+      getTree?(params: {
+        owner: string;
+        repo: string;
+        tree_sha: string;
+        recursive?: string;
+      }): Promise<{
+        data: {
+          tree?: Array<{ path?: string; type?: string; size?: number }>;
+          truncated?: boolean;
+        };
+      }>;
+    };
     pulls: {
       list?(params: {
         owner: string;
@@ -188,7 +201,7 @@ export interface GitHubInstallationClient {
     repo: string,
     checkRunId: number,
     params: {
-      conclusion: "success" | "failure" | "cancelled";
+      conclusion: "success" | "failure" | "neutral" | "cancelled";
       title: string;
       summary: string;
     }
@@ -215,6 +228,11 @@ export interface GitHubInstallationClient {
     filePath: string,
     ref: string
   ): Promise<string | null>;
+  listRepositoryFiles?(
+    owner: string,
+    repo: string,
+    ref: string
+  ): Promise<string[] | null>;
   listPullRequestReviewComments(
     owner: string,
     repo: string,
@@ -404,6 +422,68 @@ function assertRepoIdentifiers(owner: string, repo: string): void {
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizePositiveId(value: unknown): number | null {
+  return typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value > 0
+    ? value
+    : null;
+}
+
+function normalizePositiveIdString(value: unknown): string | null {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 ? String(value) : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return /^[1-9]\d*$/.test(trimmed) ? trimmed : null;
+  }
+  return null;
+}
+
+function extractCommentAuthorMetadata(item: Record<string, unknown>): {
+  userLogin: string | null;
+  userType: string | null;
+  performedViaGitHubAppId: number | null;
+  performedViaGitHubAppSlug: string | null;
+} {
+  const userObj = isPlainRecord(item.user) ? item.user : null;
+  const userLogin =
+    userObj &&
+    typeof userObj.login === "string" &&
+    userObj.login.trim().length > 0
+      ? userObj.login.trim()
+      : null;
+  const userType =
+    userObj &&
+    typeof userObj.type === "string" &&
+    userObj.type.trim().length > 0
+      ? userObj.type.trim()
+      : null;
+
+  const appObj = isPlainRecord(item.performed_via_github_app)
+    ? item.performed_via_github_app
+    : null;
+  const performedViaGitHubAppId = appObj ? normalizePositiveId(appObj.id) : null;
+  const performedViaGitHubAppSlug =
+    appObj &&
+    typeof appObj.slug === "string" &&
+    appObj.slug.trim().length > 0
+      ? appObj.slug.trim()
+      : null;
+
+  return {
+    userLogin,
+    userType,
+    performedViaGitHubAppId,
+    performedViaGitHubAppSlug
+  };
+}
+
 /**
  * Create a factory for installation-scoped Octokit clients backed by GitHubAppAuth
  * with expiration-aware token caching, rate-limit handling, and error redaction.
@@ -529,22 +609,51 @@ export function createGitHubClientFactory(
               const res = await client.rest.apps.getInstallation({
                 installation_id: installationId
               });
-              const data = res.data;
-              const account = (data.account ?? {}) as Record<string, unknown>;
-              const rawPerms = (data.permissions ?? {}) as Record<
-                string,
-                unknown
-              >;
+              const data = isPlainRecord(res?.data) ? res.data : null;
+              if (!data) {
+                return {
+                  id: installationId,
+                  accountLogin: "unknown",
+                  accountType: "User",
+                  permissions: {},
+                  appId: null,
+                  appSlug: null
+                };
+              }
+              const account = isPlainRecord(data.account) ? data.account : {};
+              const rawPerms = isPlainRecord(data.permissions)
+                ? data.permissions
+                : {};
               const permissions: Record<string, string> = {};
               for (const [k, v] of Object.entries(rawPerms)) {
                 if (typeof v === "string") permissions[k] = v;
               }
 
+              const appId =
+                data.app_id !== undefined
+                  ? normalizePositiveId(data.app_id)
+                  : normalizePositiveId(appAuth.config.appId);
+              const appSlug =
+                typeof data.app_slug === "string" &&
+                data.app_slug.trim().length > 0
+                  ? data.app_slug.trim()
+                  : null;
+
               return {
-                id: Number(data.id ?? installationId),
-                accountLogin: String(account.login ?? "unknown"),
-                accountType: String(account.type ?? "User"),
-                permissions
+                id: normalizePositiveId(data.id) ?? installationId,
+                accountLogin:
+                  typeof account.login === "string" &&
+                  account.login.trim().length > 0
+                    ? account.login.trim()
+                    : "unknown",
+                accountType:
+                  typeof account.type === "string" &&
+                  account.type.trim().length > 0
+                    ? account.type.trim()
+                    : "User",
+                permissions,
+                appId,
+                appSlug
               };
             }
           );
@@ -717,7 +826,7 @@ export function createGitHubClientFactory(
           repo: string,
           checkRunId: number,
           params: {
-            conclusion: "success" | "failure" | "cancelled";
+            conclusion: "success" | "failure" | "neutral" | "cancelled";
             title: string;
             summary: string;
           }
@@ -911,6 +1020,48 @@ export function createGitHubClientFactory(
           );
         },
 
+        async listRepositoryFiles(
+          owner: string,
+          repo: string,
+          ref: string
+        ): Promise<string[] | null> {
+          assertRepoIdentifiers(owner, repo);
+          return executeWithResilience(
+            installationId,
+            false,
+            async (client) => {
+              const getTree = client.rest.git?.getTree;
+              if (!getTree) return null;
+              try {
+                const res = await getTree({
+                  owner,
+                  repo,
+                  tree_sha: ref,
+                  recursive: "true"
+                });
+                const entries = res.data?.tree;
+                if (!Array.isArray(entries)) return null;
+                const paths: string[] = [];
+                for (const entry of entries) {
+                  if (paths.length >= 5000) break;
+                  if (entry.type !== "blob" || typeof entry.path !== "string") {
+                    continue;
+                  }
+                  if (isUnsafeRepoPath(entry.path).unsafe) continue;
+                  paths.push(entry.path);
+                }
+                return paths;
+              } catch (error) {
+                const status = extractStatus(error);
+                if (status === 404 || status === 409) {
+                  return null;
+                }
+                throw error;
+              }
+            }
+          );
+        },
+
         async listPullRequestReviewComments(
           owner: string,
           repo: string,
@@ -935,25 +1086,35 @@ export function createGitHubClientFactory(
                   per_page: 100,
                   page
                 });
-                const items = Array.isArray(res.data) ? res.data : [];
+                if (!Array.isArray(res?.data)) {
+                  throw new GitHubApiError({
+                    message:
+                      "Expected array response from GitHub listReviewComments API.",
+                    status: 502,
+                    code: "API_ERROR"
+                  });
+                }
+                const items = res.data;
                 for (const item of items) {
-                  const userObj = (item.user ?? {}) as Record<string, unknown>;
+                  if (!isPlainRecord(item)) continue;
+                  const commentId = normalizePositiveIdString(item.id);
+                  if (!commentId) continue;
+                  const author = extractCommentAuthorMetadata(item);
                   collected.push({
-                    id: String(item.id),
-                    path: String(item.path ?? ""),
+                    id: commentId,
+                    path: typeof item.path === "string" ? item.path : "",
                     line:
                       typeof item.line === "number" ? item.line : null,
                     originalLine:
                       typeof item.original_line === "number"
                         ? item.original_line
                         : null,
-                    body: String(item.body ?? ""),
+                    body: typeof item.body === "string" ? item.body : "",
                     commitId:
                       typeof item.commit_id === "string"
                         ? item.commit_id
                         : null,
-                    userLogin:
-                      typeof userObj.login === "string" ? userObj.login : null
+                    ...author
                   });
                 }
                 if (items.length < 100) break;
@@ -1048,23 +1209,32 @@ export function createGitHubClientFactory(
                 side: params.side,
                 body: params.body
               });
-              const item = res.data;
-              const userObj = (item.user ?? {}) as Record<string, unknown>;
+              const item = isPlainRecord(res?.data) ? res.data : null;
+              const commentId = item ? normalizePositiveIdString(item.id) : null;
+              if (!item || !commentId) {
+                throw new GitHubApiError({
+                  message:
+                    "GitHub returned an invalid review comment response.",
+                  status: 502,
+                  code: "API_ERROR"
+                });
+              }
+              const author = extractCommentAuthorMetadata(item);
               return {
-                id: String(item.id),
-                path: String(item.path ?? params.path),
+                id: commentId,
+                path:
+                  typeof item.path === "string" ? item.path : params.path,
                 line: typeof item.line === "number" ? item.line : params.line,
                 originalLine:
                   typeof item.original_line === "number"
                     ? item.original_line
                     : null,
-                body: String(item.body ?? params.body),
+                body: typeof item.body === "string" ? item.body : params.body,
                 commitId:
                   typeof item.commit_id === "string"
                     ? item.commit_id
                     : params.commitId,
-                userLogin:
-                  typeof userObj.login === "string" ? userObj.login : null
+                ...author
               };
             },
             { retryTransient5xx: false }
@@ -1098,21 +1268,20 @@ export function createGitHubClientFactory(
                 comment_id: numericId,
                 body
               });
-              const item = res.data;
-              const userObj = (item.user ?? {}) as Record<string, unknown>;
+              const item = isPlainRecord(res?.data) ? res.data : {};
+              const author = extractCommentAuthorMetadata(item);
               return {
-                id: String(item.id ?? commentId),
-                path: String(item.path ?? ""),
+                id: normalizePositiveIdString(item.id) ?? commentId,
+                path: typeof item.path === "string" ? item.path : "",
                 line: typeof item.line === "number" ? item.line : null,
                 originalLine:
                   typeof item.original_line === "number"
                     ? item.original_line
                     : null,
-                body: String(item.body ?? body),
+                body: typeof item.body === "string" ? item.body : body,
                 commitId:
                   typeof item.commit_id === "string" ? item.commit_id : null,
-                userLogin:
-                  typeof userObj.login === "string" ? userObj.login : null
+                ...author
               };
             },
             { retryTransient5xx: false }
@@ -1168,14 +1337,24 @@ export function createGitHubClientFactory(
                   per_page: 100,
                   page
                 });
-                const items = Array.isArray(res.data) ? res.data : [];
+                if (!Array.isArray(res?.data)) {
+                  throw new GitHubApiError({
+                    message:
+                      "Expected array response from GitHub listIssueComments API.",
+                    status: 502,
+                    code: "API_ERROR"
+                  });
+                }
+                const items = res.data;
                 for (const item of items) {
-                  const userObj = (item.user ?? {}) as Record<string, unknown>;
+                  if (!isPlainRecord(item)) continue;
+                  const commentId = normalizePositiveIdString(item.id);
+                  if (!commentId) continue;
+                  const author = extractCommentAuthorMetadata(item);
                   collected.push({
-                    id: String(item.id),
-                    body: String(item.body ?? ""),
-                    userLogin:
-                      typeof userObj.login === "string" ? userObj.login : null
+                    id: commentId,
+                    body: typeof item.body === "string" ? item.body : "",
+                    ...author
                   });
                 }
                 if (items.length < 100) break;
@@ -1211,13 +1390,20 @@ export function createGitHubClientFactory(
                 issue_number: issueNumber,
                 body
               });
-              const item = res.data;
-              const userObj = (item.user ?? {}) as Record<string, unknown>;
+              const item = isPlainRecord(res?.data) ? res.data : null;
+              const commentId = item ? normalizePositiveIdString(item.id) : null;
+              if (!item || !commentId) {
+                throw new GitHubApiError({
+                  message: "GitHub returned an invalid issue comment response.",
+                  status: 502,
+                  code: "API_ERROR"
+                });
+              }
+              const author = extractCommentAuthorMetadata(item);
               return {
-                id: String(item.id),
-                body: String(item.body ?? body),
-                userLogin:
-                  typeof userObj.login === "string" ? userObj.login : null
+                id: commentId,
+                body: typeof item.body === "string" ? item.body : body,
+                ...author
               };
             },
             { retryTransient5xx: false }
@@ -1251,13 +1437,12 @@ export function createGitHubClientFactory(
                 comment_id: numericId,
                 body
               });
-              const item = res.data;
-              const userObj = (item.user ?? {}) as Record<string, unknown>;
+              const item = isPlainRecord(res?.data) ? res.data : {};
+              const author = extractCommentAuthorMetadata(item);
               return {
-                id: String(item.id ?? commentId),
-                body: String(item.body ?? body),
-                userLogin:
-                  typeof userObj.login === "string" ? userObj.login : null
+                id: normalizePositiveIdString(item.id) ?? commentId,
+                body: typeof item.body === "string" ? item.body : body,
+                ...author
               };
             }
           );

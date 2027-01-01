@@ -26,6 +26,47 @@ export type PrPublicationStatus =
   | "FAILED";
 export type PrCommentKind = "SUMMARY" | "INLINE";
 export type PrCommentStatus = "ACTIVE" | "RESOLVED" | "OUTDATED" | "FAILED";
+export type FindingVerificationStatusDb =
+  | "VERIFIED"
+  | "REJECTED"
+  | "UNCERTAIN"
+  | "UNAVAILABLE";
+export type FindingFeedbackStateDb =
+  | "PENDING"
+  | "ACCEPTED"
+  | "DISMISSED"
+  | "FALSE_POSITIVE"
+  | "RESOLVED";
+export type FindingFeedbackVerdict =
+  | "HELPFUL"
+  | "NOT_HELPFUL"
+  | "CORRECT"
+  | "INCORRECT"
+  | "FALSE_POSITIVE";
+
+export function mapVerdictToFeedbackState(
+  verdict: FindingFeedbackVerdict
+): FindingFeedbackStateDb {
+  switch (verdict) {
+    case "FALSE_POSITIVE":
+      return "FALSE_POSITIVE";
+    case "INCORRECT":
+    case "NOT_HELPFUL":
+      return "DISMISSED";
+    case "CORRECT":
+    case "HELPFUL":
+      return "ACCEPTED";
+  }
+}
+
+export class DuplicateFeedbackError extends Error {
+  readonly code = "DUPLICATE_FEEDBACK";
+
+  constructor(message = "Feedback has already been submitted for this finding.") {
+    super(message);
+    this.name = "DuplicateFeedbackError";
+  }
+}
 
 export interface InstallationRecord {
   id: string;
@@ -114,6 +155,18 @@ export interface ReviewResultRecord {
   publicationErrorCode?: string | null | undefined;
   publicationLockOwner?: string | null | undefined;
   publicationLeaseExpiresAt?: Date | null | undefined;
+  dimensionScores?: unknown;
+  limitedConfidence?: unknown;
+  reviewStatus?: string | undefined;
+  completedAt?: Date | null | undefined;
+  llmProvider?: string | null | undefined;
+  llmDetectorModel?: string | null | undefined;
+  llmVerifierModel?: string | null | undefined;
+  reviewDurationMs?: number | null | undefined;
+  inputTokens?: number | null | undefined;
+  outputTokens?: number | null | undefined;
+  totalTokens?: number | null | undefined;
+  estimatedCostUsd?: number | null | undefined;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -147,13 +200,78 @@ export interface ReviewFindingRecord {
   confidence: number | null;
   filePath: string;
   lineNumber: number;
+  startLine?: number | null | undefined;
+  endLine?: number | null | undefined;
   title: string;
   description: string;
   recommendation: string;
+  evidence?: string | null | undefined;
+  suggestedReplacement?: string | null | undefined;
   source: string;
   category: string | null;
   analyzer: string | null;
+  model?: string | null | undefined;
+  promptVersion?: string | null | undefined;
+  verificationStatus?: FindingVerificationStatusDb | null | undefined;
+  feedbackState?: FindingFeedbackStateDb | undefined;
   createdAt: Date;
+}
+
+export interface FindingFeedbackRecord {
+  id: string;
+  reviewFindingId: string;
+  installationId: number;
+  repositoryId: number;
+  pullRequestNumber: number;
+  githubUserId: string;
+  githubLogin: string;
+  verdict: FindingFeedbackVerdict;
+  explanation: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface RepositorySettingsRecord {
+  id: string;
+  installationId: number;
+  repositoryId: number;
+  repositoryOwner: string;
+  repositoryName: string;
+  autoReviewEnabled: boolean;
+  minSeverity: string;
+  minConfidence: number;
+  maxComments: number;
+  reviewMode: string;
+  enableTypeCheck: boolean;
+  enableAstContext: boolean;
+  enableSemgrep: boolean;
+  enableGitleaks: boolean;
+  enableNpmAudit: boolean;
+  enableOsvScanner: boolean;
+  ignorePatterns: unknown;
+  includePatterns: unknown;
+  customInstructions: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface ReviewUsageRecord {
+  id: string;
+  reviewJobId: string;
+  installationId: number;
+  repositoryId: number;
+  pullRequestNumber: number;
+  reviewStatus: string;
+  llmProvider: string | null;
+  llmDetectorModel: string | null;
+  llmVerifierModel: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  estimatedCostUsd: number | null;
+  reviewDurationMs: number | null;
+  createdAt: Date;
+  updatedAt: Date;
 }
 
 export class DatabaseUnavailableError extends Error {

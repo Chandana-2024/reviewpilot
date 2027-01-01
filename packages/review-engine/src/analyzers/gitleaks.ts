@@ -189,6 +189,18 @@ export async function runGitleaksAnalyzer(
       };
     }
 
+    if (res.exitCode === null) {
+      return {
+        analyzer: "gitleaks",
+        status: "error",
+        findings: [],
+        reason:
+          res.errorMessage ??
+          "Gitleaks failed to execute without an exit code.",
+        durationMs: Date.now() - startMs
+      };
+    }
+
     // Gitleaks commonly returns exitCode 0 (no leaks or --exit-code 0) or 1 (leaks found).
     if (res.exitCode !== null && res.exitCode > 1) {
       return {

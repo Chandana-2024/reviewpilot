@@ -1,6 +1,8 @@
 import type {
   BlastRadiusLevel,
   Finding,
+  LimitedConfidenceNotice,
+  LimitedConfidenceReason,
   PrRiskLevel,
   Severity
 } from "./types.js";
@@ -25,6 +27,8 @@ export interface PrRiskAssessment {
   blastRadius: BlastRadiusLevel;
   criticalDomains: CriticalDomain[];
   factors: string[];
+  hasUncertainCriticalGate?: boolean | undefined;
+  uncertaintyReasons?: string[] | undefined;
 }
 
 export interface RiskContext {
@@ -266,6 +270,8 @@ export function calculatePrRisk(
   let hasCriticalGate = false;
   let hasHighGate = false;
   let hasMediumGate = false;
+  let hasUncertainCriticalGate = false;
+  const uncertaintyReasons: string[] = [];
   let mediumReliableCount = 0;
   let mediumTotalCount = 0;
 
@@ -314,13 +320,27 @@ export function calculatePrRisk(
         factors.push(
           `Verified Critical finding (${finding.ruleId}) with confidence ${confidence.toFixed(2)}.`
         );
+      } else if (verified) {
+        // SRS 4.4 safety gate: ANY verified Critical finding must force PR Risk
+        // to High or Critical regardless of numeric averages or low/unknown confidence.
+        hasHighGate = true;
+        hasUncertainCriticalGate = true;
+        const confLabel = known ? confidence.toFixed(2) : "unknown";
+        const msg = `Verified Critical finding (${finding.ruleId}) has low/uncertain confidence (${confLabel}); escalated to High per safety gate (manual review required).`;
+        factors.push(msg);
+        uncertaintyReasons.push(msg);
       } else if (confidence >= 0.4) {
         hasHighGate = true;
-        factors.push(
-          `Critical finding (${finding.ruleId}) did not meet verified/confidence Critical gate; escalated to High.`
-        );
+        const statusLabel = finding.verificationStatus ?? "unverified";
+        const msg = `Unverified Critical finding (${finding.ruleId}, status: ${statusLabel}) escalated to High pending verification.`;
+        factors.push(msg);
+        uncertaintyReasons.push(msg);
       } else {
         hasMediumGate = true;
+        const statusLabel = finding.verificationStatus ?? "unverified";
+        uncertaintyReasons.push(
+          `Unverified low-confidence Critical finding (${finding.ruleId}, status: ${statusLabel}, confidence: ${confidence.toFixed(2)}) requires verification.`
+        );
       }
     } else if (finding.severity === "High") {
       if (
@@ -402,6 +422,138 @@ export function calculatePrRisk(
     score,
     blastRadius: maxBlast,
     criticalDomains: [...allDomains],
-    factors
+    factors,
+    ...(hasUncertainCriticalGate ? { hasUncertainCriticalGate: true } : {}),
+    ...(uncertaintyReasons.length > 0 ? { uncertaintyReasons } : {})
+  };
+}
+
+/**
+ * Build a standardized limited-confidence notice whenever evidence is missing,
+ * AI/external analyzers are unavailable or failed, type checking is incomplete,
+ * snapshot limits were hit, or Code Strength dimensions are unmeasured.
+ */
+export function assessLimitedConfidence(input: {
+  findings?: readonly Finding[] | undefined;
+  aiReviewStatus?: "completed" | "skipped" | "unavailable" | undefined;
+  aiReviewMessage?: string | undefined;
+  analyzerStatuses?:
+    | ReadonlyArray<{
+        analyzer: string;
+        status: string;
+        reason?: string | undefined;
+      }>
+    | undefined;
+  typeCheckIncompleteReasons?: readonly string[] | undefined;
+  snapshotWarnings?: readonly string[] | undefined;
+  unmeasuredDimensions?: readonly string[] | undefined;
+  uncertainFindingCount?: number | undefined;
+}): LimitedConfidenceNotice {
+  const reasons: LimitedConfidenceReason[] = [];
+
+  if (input.aiReviewStatus === "unavailable") {
+    reasons.push({
+      code: "ai_unavailable",
+      source: "ai",
+      message:
+        input.aiReviewMessage ||
+        "AI review was unavailable; findings reflect deterministic checks only."
+    });
+  } else if (input.aiReviewStatus === "skipped") {
+    reasons.push({
+      code: "ai_skipped",
+      source: "ai",
+      message:
+        input.aiReviewMessage ||
+        "AI review was skipped for this run."
+    });
+  }
+
+  for (const status of input.analyzerStatuses ?? []) {
+    if (status.analyzer === "ai") continue;
+    if (status.status === "unavailable") {
+      reasons.push({
+        code: "analyzer_unavailable",
+        source: status.analyzer,
+        message:
+          status.reason || `${status.analyzer} analyzer was unavailable.`
+      });
+    } else if (status.status === "error" || status.status === "failed") {
+      reasons.push({
+        code: "analyzer_failed",
+        source: status.analyzer,
+        message:
+          status.reason || `${status.analyzer} analyzer failed to complete.`
+      });
+    }
+  }
+
+  if (
+    input.typeCheckIncompleteReasons &&
+    input.typeCheckIncompleteReasons.length > 0
+  ) {
+    reasons.push({
+      code: "typecheck_incomplete",
+      source: "typescript",
+      message: `Full project TypeScript type checking was incomplete (${input.typeCheckIncompleteReasons.join(", ")}).`
+    });
+  }
+
+  for (const warning of input.snapshotWarnings ?? []) {
+    reasons.push({
+      code: "snapshot_truncated",
+      source: "snapshot",
+      message: warning
+    });
+  }
+
+  const findings = input.findings ?? [];
+  const missingEvidenceCount = findings.filter(
+    (f) =>
+      !(f.source === "ai" && f.verificationStatus === "rejected") &&
+      (!f.evidence || f.evidence.trim().length === 0)
+  ).length;
+  if (missingEvidenceCount > 0) {
+    reasons.push({
+      code: "missing_evidence",
+      source: "findings",
+      message: `${missingEvidenceCount} finding(s) are missing exact evidence snippets.`
+    });
+  }
+
+  const uncertainCount =
+    input.uncertainFindingCount ??
+    findings.filter(
+      (f) =>
+        f.verificationStatus === "uncertain" ||
+        f.verificationStatus === "unavailable"
+    ).length;
+  if (uncertainCount > 0) {
+    reasons.push({
+      code: "uncertain_findings",
+      source: "verifier",
+      message: `${uncertainCount} AI finding(s) had uncertain or unavailable verification.`
+    });
+  }
+
+  if (input.unmeasuredDimensions && input.unmeasuredDimensions.length > 0) {
+    reasons.push({
+      code: "unmeasured_dimensions",
+      source: "scoring",
+      message: `Code Strength dimensions unmeasured: ${input.unmeasuredDimensions.join(", ")}.`
+    });
+  }
+
+  const active = reasons.length > 0;
+  const summary = active
+    ? `Limited confidence (${reasons.length} factor(s)): ${[
+        ...new Set(reasons.map((r) => r.source))
+      ].join(", ")} — do not treat a clean score as proof of safety.`
+    : "Full configured evidence collected.";
+
+  return {
+    active,
+    reasons,
+    summary
   };
 }
