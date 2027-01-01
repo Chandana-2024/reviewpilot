@@ -363,19 +363,23 @@ Keep GitHub credentials and private keys secure.
 
 ## Screenshots
 
-### Pull Request Review Overview
+### 1. GitHub Pull Request Overview
 
-![ReviewPilot Pull Request Overview](docs/screenshots/pr-review-overview.png)
+Shows the ReviewPilot GitHub App integration and Pull Request review activity.
 
-### Inline Security Finding
+![GitHub Pull Request Overview](docs/Screenshot%202027-01-01%20184428.png)
 
-![ReviewPilot Inline Security Finding](docs/screenshots/inline-security-finding.png)
+### 2. Automated Inline Security Finding
 
-### Review Summary
+ReviewPilot detects unsafe `eval()` usage and publishes a Critical security finding with confidence and a suggested fix.
 
-![ReviewPilot Review Summary](docs/screenshots/review-summary.png)
+![ReviewPilot Inline Security Finding](docs/Screenshot%202027-01-01%20184447.png)
 
----
+### 3. AI Review Summary
+
+Displays the overall risk level, code strength score, AI review status, detected findings, and scanner status.
+
+![ReviewPilot AI Review Summary](docs/Screenshot%202027-01-01%20184506.png)
 
 ## Testing and Validation
 
